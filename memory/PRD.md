@@ -38,17 +38,17 @@ Build the Bidding Platform V3 from the provided developer kit. User asked the pr
 - Audit log + buyer/supplier-scoped stats
 - Buyer & Supplier dashboards, Events list, Event detail, Suppliers list, Supplier profile, Audit explorer
 
-### Phase 2 — Governance, Forward Auctions & Realtime
-- Forward auctions (sales) + Open events (no invite required)
-- Override governance: Award Committee proposes alt winner with reason → independent Approver validates
-- Dynamic extension rules (anti-snipe)
-- Sealed-bid + multi-attribute auctions
-- True WebSocket realtime updates
-- Email notifications (SendGrid/Resend)
-- Document upload (supplier certifications)
-- Audit Explorer with filters & CSV/PDF export
-- PO / Award Order generation
-- Configurable approval hierarchies
+### Phase 2 — Governance, Forward Auctions & Savings (✅ DONE — 2026-01)
+- Forward auctions (sales — highest bid wins) end-to-end
+- Override governance: Award Committee proposes alt winner with reason → independent Approver decides (SoD enforced)
+- Anti-snipe dynamic extension (configurable trigger window + extension seconds, `extensions_count` tracked)
+- 🌟 **Savings Dashboard** with KPIs, by-quarter chart, by-type breakdown, awarded-events table
+- **CFO-grade quarterly report** (print-friendly HTML at `/savings/report`, browser-print to PDF)
+- **CSV exports** for savings (`/api/savings/quarterly-report.csv?quarter=...`) and audit log (`/api/audit-logs.csv`)
+- **Award Order document** (printable HTML at `/api/events/{id}/award-document.html`, `?print=0` toggle)
+- Cross-tenant audit visibility fix: audit entries inherit `tenant_id` from the entity (event), so supplier-triggered extensions and admin-decided overrides are visible to the owning buyer's audit log
+- CFO-grade savings %: value-weighted (`total_savings/total_baseline*100`), not arithmetic mean
+- Override reason: whitespace-only rejected; trimmed before persistence
 
 ### Phase 3 — Enterprise, Compliance & Integrations
 - MFA (email OTP) + SSO/SAML/OIDC
@@ -62,9 +62,10 @@ Build the Bidding Platform V3 from the provided developer kit. User asked the pr
 - Tamper-evident audit logs (chained hashes / WORM)
 - Advanced search (Elasticsearch), localization, accessibility (WCAG 2.1 AA)
 
-## What's Implemented (Phase 1 — 2026-01-26)
-- Backend: 39 e2e tests passing (35 lifecycle + auth + suppliers + audit + stats, plus 4 cookie-only auth regression tests after refactor)
-- Frontend: Login (with quick-test buttons), Register (buyer/supplier), Dashboard, Events list, Event Wizard, Event Detail (live bidding + lifecycle actions + countdown), Suppliers (approve/reject), Supplier Profile, Audit Log
+## What's Implemented (Phase 1 — 2026-01-26 · Phase 2 — 2026-01-26)
+- Phase 1: 39 e2e tests passing (auth, suppliers, lifecycle, SoD, bids, masking, award, audit, stats, cookie-only auth)
+- Phase 2: 19 additional e2e tests (forward auctions, anti-snipe, override propose+decide+SoD, savings summary + value-weighted %, CSV exports, award document, cross-tenant audit visibility) — total **58/58 PASSING**
+- Frontend: Login (with quick-test buttons), Register, Dashboard, Events list, Event Wizard (with reverse/forward selector + anti-snipe settings), Event Detail (live bidding + lifecycle + override propose/decide + award doc download), Suppliers, Supplier Profile, Audit Log (with CSV export), **Savings Dashboard** with charts + filters + exports, **CFO Savings Report** print page
 
 ## Code Quality (Refactor — 2026-01-26)
 - Auth uses **httpOnly+Secure+SameSite=None cookies only** (localStorage Bearer fallback removed)

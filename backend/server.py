@@ -208,9 +208,17 @@ def require_supplier():
     return dep
 
 async def audit(actor: dict, action: str, entity_type: str, entity_id: str, payload: dict = None):
+    # Resolve tenant_id from the entity when possible so cross-actor events
+    # (supplier-triggered extension, admin-decided override) remain visible to
+    # the owning buyer tenant's audit log.
+    tenant_id = actor.get("tenant_id")
+    if entity_type == "event" and entity_id:
+        ev = await db.events.find_one({"id": entity_id}, {"_id": 0, "tenant_id": 1})
+        if ev and ev.get("tenant_id"):
+            tenant_id = ev["tenant_id"]
     log = {
         "id": str(uuid.uuid4()),
-        "tenant_id": actor.get("tenant_id"),
+        "tenant_id": tenant_id,
         "actor_id": actor["id"],
         "actor_email": actor["email"],
         "action": action,
