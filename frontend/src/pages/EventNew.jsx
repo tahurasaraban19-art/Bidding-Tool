@@ -3,6 +3,25 @@ import { useNavigate } from "react-router-dom";
 import { api, formatApiError } from "@/lib/api";
 import { ArrowLeft, ArrowRight, Plus, Trash2, CheckCircle2 } from "lucide-react";
 
+function StepNumber({ index, currentStep }) {
+  if (index < currentStep) {
+    return (
+      <span className="w-6 h-6 flex items-center justify-center border bg-blue-700 text-white border-blue-700">
+        <CheckCircle2 size={12} />
+      </span>
+    );
+  }
+  if (index === currentStep) {
+    return <span className="w-6 h-6 flex items-center justify-center border border-blue-700 text-blue-700">{index + 1}</span>;
+  }
+  return <span className="w-6 h-6 flex items-center justify-center border border-slate-300 text-slate-400">{index + 1}</span>;
+}
+
+const newLot = () => ({
+  _key: (typeof crypto !== "undefined" && crypto.randomUUID) ? crypto.randomUUID() : `lot-${Date.now()}-${Math.random()}`,
+  name: "", description: "", quantity: 1, uom: "unit", starting_price: 100, reserve_price: null,
+});
+
 const empty = {
   title: "",
   description: "",
@@ -11,7 +30,7 @@ const empty = {
   bid_increment_value: 10,
   tie_breaker: "earliest",
   duration_minutes: 60,
-  lots: [{ name: "", description: "", quantity: 1, uom: "unit", starting_price: 100, reserve_price: null }],
+  lots: [newLot()],
   invited_supplier_company_ids: [],
 };
 
@@ -25,8 +44,12 @@ export default function EventNew() {
 
   useEffect(() => {
     (async () => {
-      const { data } = await api.get("/suppliers");
-      setSuppliers(data.filter(s => s.status === "approved"));
+      try {
+        const { data } = await api.get("/suppliers");
+        setSuppliers(data.filter(s => s.status === "approved"));
+      } catch (err) {
+        console.error("[event-new] failed to load suppliers:", err);
+      }
     })();
   }, []);
 
@@ -50,10 +73,10 @@ export default function EventNew() {
     try {
       const payload = {
         ...form,
-        lots: form.lots.map(l => ({
+        lots: form.lots.map(({ _key, ...l }) => ({
           ...l,
-          quantity: parseFloat(l.quantity)||1,
-          starting_price: parseFloat(l.starting_price)||0,
+          quantity: parseFloat(l.quantity) || 1,
+          starting_price: parseFloat(l.starting_price) || 0,
           reserve_price: l.reserve_price !== null && l.reserve_price !== "" ? parseFloat(l.reserve_price) : null,
         })),
         bid_increment_value: parseFloat(form.bid_increment_value)||0,
@@ -78,9 +101,7 @@ export default function EventNew() {
         {steps.map((s,i)=>(
           <React.Fragment key={s}>
             <div className={`flex items-center gap-2 text-xs font-semibold uppercase tracking-widest ${i<=step? "text-blue-700":"text-slate-400"}`}>
-              <span className={`w-6 h-6 flex items-center justify-center border ${i<step? "bg-blue-700 text-white border-blue-700": i===step? "border-blue-700 text-blue-700":"border-slate-300 text-slate-400"}`}>
-                {i<step ? <CheckCircle2 size={12}/> : i+1}
-              </span>
+              <StepNumber index={i} currentStep={step} />
               {s}
             </div>
             {i<steps.length-1 && <div className={`flex-1 h-px ${i<step? "bg-blue-700":"bg-slate-200"}`}/>}
@@ -107,7 +128,7 @@ export default function EventNew() {
         {step===1 && (
           <div className="space-y-4" data-testid="step-lots">
             {form.lots.map((l,i)=>(
-              <div key={i} className="border border-slate-200 p-4">
+              <div key={l._key} className="border border-slate-200 p-4">
                 <div className="flex items-center justify-between mb-3">
                   <div className="text-xs uppercase tracking-widest font-semibold text-slate-500">Lot #{i+1}</div>
                   {form.lots.length>1 && (

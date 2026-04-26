@@ -24,13 +24,18 @@ export default function Dashboard() {
   const supplier = isSupplier(user);
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       try {
         const [s, e] = await Promise.all([api.get("/stats"), api.get("/events")]);
+        if (cancelled) return;
         setStats(s.data);
         setEvents(e.data.slice(0, 6));
-      } catch {}
+      } catch (err) {
+        console.error("[dashboard] failed to load:", err);
+      }
     })();
+    return () => { cancelled = true; };
   }, []);
 
   return (

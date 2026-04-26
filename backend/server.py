@@ -308,12 +308,12 @@ async def set_supplier_status(supplier_id: str, body: SupplierStatusIn, user: di
 def _build_lots(lots: List[LotIn]) -> List[dict]:
     return [{
         "id": str(uuid.uuid4()),
-        "name": l.name, "description": l.description or "",
-        "quantity": l.quantity, "uom": l.uom,
-        "starting_price": l.starting_price,
-        "reserve_price": l.reserve_price,
+        "name": lt.name, "description": lt.description or "",
+        "quantity": lt.quantity, "uom": lt.uom,
+        "starting_price": lt.starting_price,
+        "reserve_price": lt.reserve_price,
         "current_best": None,
-    } for l in lots]
+    } for lt in lots]
 
 @api.post("/events")
 async def create_event(body: EventCreateIn, user: dict = Depends(require_buyer())):
@@ -382,7 +382,7 @@ async def update_event(event_id: str, body: EventUpdateIn, user: dict = Depends(
         raise HTTPException(400, "Only draft events are editable")
     update = body.model_dump(exclude_none=True)
     if "lots" in update:
-        update["lots"] = _build_lots([LotIn(**l) for l in update["lots"]])
+        update["lots"] = _build_lots([LotIn(**lt) for lt in update["lots"]])
     if "starts_at" in update and isinstance(update["starts_at"], datetime):
         update["starts_at"] = iso(update["starts_at"])
     if "ends_at" in update and isinstance(update["ends_at"], datetime):
@@ -451,6 +451,30 @@ async def award_event(event_id: str, user: dict = Depends(get_current_user)):
     await audit(user, "event.awarded", "event", event_id, {"lots": len(award["lots"])})
     return await db.events.find_one({"id": event_id}, {"_id": 0})
 
+# ---------- Bid logic helpers ----------
+def _calc_min_decrement(best_amount: float, inc_type: str, inc_val: float) -> float:
+    if inc_type == "fixed":
+        return inc_val
+    if inc_type == "percentage":
+        return best_amount * (inc_val / 100.0)
+    return 0.0
+
+async def _current_best_amount(event_id: str, lot_id: str, fallback: float) -> float:
+    best = await db.bids.find(
+        {"event_id": event_id, "lot_id": lot_id}, {"_id": 0}
+    ).sort("amount", 1).limit(1).to_list(1)
+    return best[0]["amount"] if best else fallback
+
+def _validate_bid_amount(amount: float, best: float, min_decrement: float) -> None:
+    if amount <= 0:
+        raise HTTPException(400, "Amount must be positive")
+    required_max = best - min_decrement
+    if amount > required_max:
+        raise HTTPException(
+            400,
+            f"Bid must be ≤ {required_max} (current best {best}, min decrement {min_decrement})",
+        )
+
 # ---------- Bids ----------
 @api.post("/events/{event_id}/bids")
 async def place_bid(event_id: str, body: BidIn, user: dict = Depends(require_supplier())):
@@ -461,33 +485,16 @@ async def place_bid(event_id: str, body: BidIn, user: dict = Depends(require_sup
         raise HTTPException(400, "Event is not live")
     if user["supplier_company_id"] not in ev.get("invited_supplier_company_ids", []):
         raise HTTPException(403, "You are not invited to this event")
-
-    # check end time
-    ends_at = datetime.fromisoformat(ev["ends_at"])
-    if now_utc() > ends_at:
+    if now_utc() > datetime.fromisoformat(ev["ends_at"]):
         raise HTTPException(400, "Event has ended")
 
-    lot = next((l for l in ev["lots"] if l["id"] == body.lot_id), None)
+    lot = next((lt for lt in ev["lots"] if lt["id"] == body.lot_id), None)
     if not lot:
         raise HTTPException(400, "Invalid lot")
 
-    # find current best for this lot
-    best = await db.bids.find({"event_id": event_id, "lot_id": body.lot_id}, {"_id": 0}).sort("amount", 1).limit(1).to_list(1)
-    best_amt = best[0]["amount"] if best else lot["starting_price"]
-
-    # reverse auction: new bid must be lower than current best by at least increment
-    inc_type = ev["bid_increment_type"]; inc_val = ev["bid_increment_value"]
-    if inc_type == "fixed":
-        min_decrement = inc_val
-    elif inc_type == "percentage":
-        min_decrement = best_amt * (inc_val / 100.0)
-    else:
-        min_decrement = 0
-    required_max = best_amt - min_decrement
-    if body.amount > required_max:
-        raise HTTPException(400, f"Bid must be ≤ {required_max} (current best {best_amt}, min decrement {min_decrement})")
-    if body.amount <= 0:
-        raise HTTPException(400, "Amount must be positive")
+    best_amt = await _current_best_amount(event_id, body.lot_id, lot["starting_price"])
+    min_decrement = _calc_min_decrement(best_amt, ev["bid_increment_type"], ev["bid_increment_value"])
+    _validate_bid_amount(body.amount, best_amt, min_decrement)
 
     bid_id = str(uuid.uuid4())
     bid_doc = {
@@ -502,27 +509,65 @@ async def place_bid(event_id: str, body: BidIn, user: dict = Depends(require_sup
     }
     await db.bids.insert_one(bid_doc)
 
-    # update lot best snapshot
+    # Recompute best for the lot from authoritative source rather than blindly overwriting.
+    new_best = await _current_best_amount(event_id, body.lot_id, lot["starting_price"])
     await db.events.update_one(
         {"id": event_id, "lots.id": body.lot_id},
-        {"$set": {"lots.$.current_best": body.amount}},
+        {"$set": {"lots.$.current_best": new_best}},
     )
     await audit(user, "bid.place", "bid", bid_id, {"event_id": event_id, "lot_id": body.lot_id, "amount": body.amount})
     return serialize_doc(bid_doc)
+
+def _bid_entry_for_buyer(b: dict, ev_status: str, suppliers_map: dict) -> dict:
+    """Buyer view: masked during live, revealed after close/award."""
+    base = {"amount": b["amount"], "lead_time_days": b.get("lead_time_days"),
+            "created_at": b["created_at"], "bid_id": b["id"]}
+    if ev_status == "live":
+        base["supplier_label"] = f"S-{b['supplier_company_id'][:6].upper()}"
+    else:
+        base["supplier_label"] = suppliers_map.get(
+            b["supplier_company_id"], f"S-{b['supplier_company_id'][:6].upper()}"
+        )
+        base["supplier_company_id"] = b["supplier_company_id"]
+    return base
+
+def _bid_entry_for_supplier(b: dict, my_supplier_id: Optional[str]) -> dict:
+    base = {"amount": b["amount"], "lead_time_days": b.get("lead_time_days"),
+            "created_at": b["created_at"], "bid_id": b["id"]}
+    if b["supplier_company_id"] == my_supplier_id:
+        base["supplier_label"] = "You"
+        base["mine"] = True
+    else:
+        base["supplier_label"] = f"S-{b['supplier_company_id'][:6].upper()}"
+    return base
+
+def _build_lot_leaderboard(lot: dict, lot_bids: list, *, is_buyer: bool,
+                           ev_status: str, my_supplier_id: Optional[str],
+                           suppliers_map: dict) -> dict:
+    leaderboard = []
+    for idx, b in enumerate(lot_bids):
+        entry = (_bid_entry_for_buyer(b, ev_status, suppliers_map)
+                 if is_buyer else _bid_entry_for_supplier(b, my_supplier_id))
+        entry["rank"] = idx + 1
+        leaderboard.append(entry)
+    return {
+        "lot_id": lot["id"], "lot_name": lot["name"],
+        "starting_price": lot["starting_price"],
+        "current_best": lot.get("current_best"),
+        "total_bids": len(lot_bids),
+        "leaderboard": leaderboard,
+    }
 
 @api.get("/events/{event_id}/bids")
 async def get_event_bids(event_id: str, user: dict = Depends(get_current_user)):
     ev = await db.events.find_one({"id": event_id}, {"_id": 0})
     if not ev:
         raise HTTPException(404)
-    bids = await db.bids.find({"event_id": event_id}, {"_id": 0}).sort([("amount", 1), ("created_at", 1)]).to_list(2000)
+    bids = await db.bids.find({"event_id": event_id}, {"_id": 0}) \
+        .sort([("amount", 1), ("created_at", 1)]).to_list(2000)
 
     is_buyer = user["role"] in ROLES_BUYER or user["role"] == "platform_admin"
-    is_active = ev["status"] in ("live", "closed")
     reveal_after_close = ev["status"] in ("closed", "awarded")
-
-    # Build leaderboards per lot
-    lots_view = []
     suppliers_map = {}
     if is_buyer and reveal_after_close:
         sc_ids = list({b["supplier_company_id"] for b in bids})
@@ -530,40 +575,17 @@ async def get_event_bids(event_id: str, user: dict = Depends(get_current_user)):
             scs = await db.supplier_companies.find({"id": {"$in": sc_ids}}, {"_id": 0}).to_list(500)
             suppliers_map = {s["id"]: s["name"] for s in scs}
 
-    for lot in ev["lots"]:
-        lot_bids = [b for b in bids if b["lot_id"] == lot["id"]]
-        leaderboard = []
-        for idx, b in enumerate(lot_bids):
-            entry = {
-                "rank": idx + 1,
-                "amount": b["amount"],
-                "lead_time_days": b.get("lead_time_days"),
-                "created_at": b["created_at"],
-                "bid_id": b["id"],
-            }
-            if is_buyer and ev["status"] == "live":
-                # buyers see masked codes during live event
-                entry["supplier_label"] = f"S-{b['supplier_company_id'][:6].upper()}"
-            elif is_buyer and reveal_after_close:
-                entry["supplier_label"] = suppliers_map.get(b["supplier_company_id"], f"S-{b['supplier_company_id'][:6].upper()}")
-                entry["supplier_company_id"] = b["supplier_company_id"]
-            else:
-                # supplier view - mask all but their own
-                if b["supplier_company_id"] == user.get("supplier_company_id"):
-                    entry["supplier_label"] = "You"
-                    entry["mine"] = True
-                else:
-                    entry["supplier_label"] = f"S-{b['supplier_company_id'][:6].upper()}"
-            leaderboard.append(entry)
-        lots_view.append({
-            "lot_id": lot["id"],
-            "lot_name": lot["name"],
-            "starting_price": lot["starting_price"],
-            "current_best": lot.get("current_best"),
-            "total_bids": len(lot_bids),
-            "leaderboard": leaderboard if (is_active or reveal_after_close or is_buyer) else [],
-        })
-
+    lots_view = [
+        _build_lot_leaderboard(
+            lot,
+            [b for b in bids if b["lot_id"] == lot["id"]],
+            is_buyer=is_buyer,
+            ev_status=ev["status"],
+            my_supplier_id=user.get("supplier_company_id"),
+            suppliers_map=suppliers_map,
+        )
+        for lot in ev["lots"]
+    ]
     return {"event_id": event_id, "status": ev["status"], "lots": lots_view}
 
 # ---------- Audit ----------
@@ -616,83 +638,72 @@ async def ensure_indexes():
     await db.supplier_companies.create_index("name")
     await db.audit_logs.create_index("created_at")
 
-async def seed_data():
+async def _seed_admin():
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@biddingplatform.com")
     admin_pw = os.environ.get("ADMIN_PASSWORD", "Admin@123")
-    if not await db.users.find_one({"email": admin_email}):
-        await db.users.insert_one({
-            "id": str(uuid.uuid4()),
-            "email": admin_email,
-            "password_hash": hash_password(admin_pw),
-            "name": "Platform Admin",
-            "role": "platform_admin",
-            "company_name": "Platform",
-            "created_at": iso(now_utc()),
-        })
+    if await db.users.find_one({"email": admin_email}):
+        return
+    await db.users.insert_one({
+        "id": str(uuid.uuid4()),
+        "email": admin_email,
+        "password_hash": hash_password(admin_pw),
+        "name": "Platform Admin",
+        "role": "platform_admin",
+        "company_name": "Platform",
+        "created_at": iso(now_utc()),
+    })
 
-    # Test buyer
-    buyer_email = "buyer@acme.com"
-    if not await db.users.find_one({"email": buyer_email}):
-        tid = str(uuid.uuid4())
-        await db.tenants.insert_one({"id": tid, "name": "Acme Corp", "created_at": iso(now_utc())})
-        await db.users.insert_one({
-            "id": str(uuid.uuid4()),
-            "email": buyer_email,
-            "password_hash": hash_password("Buyer@123"),
-            "name": "Alice Buyer",
-            "role": "buyer_admin",
-            "company_name": "Acme Corp",
-            "tenant_id": tid,
-            "created_at": iso(now_utc()),
-        })
+async def _seed_buyer(email: str, name: str, password: str, company: str):
+    if await db.users.find_one({"email": email}):
+        return
+    tid = str(uuid.uuid4())
+    await db.tenants.insert_one({"id": tid, "name": company, "created_at": iso(now_utc())})
+    await db.users.insert_one({
+        "id": str(uuid.uuid4()),
+        "email": email,
+        "password_hash": hash_password(password),
+        "name": name,
+        "role": "buyer_admin",
+        "company_name": company,
+        "tenant_id": tid,
+        "created_at": iso(now_utc()),
+    })
 
-    # Test supplier (approved)
-    supplier_email = "supplier@globex.com"
-    if not await db.users.find_one({"email": supplier_email}):
-        sc_id = str(uuid.uuid4())
-        await db.supplier_companies.insert_one({
-            "id": sc_id,
-            "name": "Globex Industries",
-            "categories": ["IT Hardware", "Office Supplies"],
-            "service_areas": ["US", "EU"],
-            "status": "approved",
-            "description": "Reliable supplier of IT hardware and office supplies.",
-            "created_at": iso(now_utc()),
-        })
-        await db.users.insert_one({
-            "id": str(uuid.uuid4()),
-            "email": supplier_email,
-            "password_hash": hash_password("Supplier@123"),
-            "name": "Bob Supplier",
-            "role": "supplier_admin",
-            "company_name": "Globex Industries",
-            "supplier_company_id": sc_id,
-            "created_at": iso(now_utc()),
-        })
+async def _seed_supplier(email: str, name: str, password: str, company: str,
+                         categories: list, service_areas: list, description: str):
+    if await db.users.find_one({"email": email}):
+        return
+    sc_id = str(uuid.uuid4())
+    await db.supplier_companies.insert_one({
+        "id": sc_id, "name": company,
+        "categories": categories, "service_areas": service_areas,
+        "status": "approved", "description": description,
+        "created_at": iso(now_utc()),
+    })
+    await db.users.insert_one({
+        "id": str(uuid.uuid4()),
+        "email": email,
+        "password_hash": hash_password(password),
+        "name": name,
+        "role": "supplier_admin",
+        "company_name": company,
+        "supplier_company_id": sc_id,
+        "created_at": iso(now_utc()),
+    })
 
-    # Second supplier
-    supplier2_email = "supplier@initech.com"
-    if not await db.users.find_one({"email": supplier2_email}):
-        sc_id = str(uuid.uuid4())
-        await db.supplier_companies.insert_one({
-            "id": sc_id,
-            "name": "Initech Solutions",
-            "categories": ["IT Services", "Consulting"],
-            "service_areas": ["US"],
-            "status": "approved",
-            "description": "IT services and software consulting.",
-            "created_at": iso(now_utc()),
-        })
-        await db.users.insert_one({
-            "id": str(uuid.uuid4()),
-            "email": supplier2_email,
-            "password_hash": hash_password("Supplier@123"),
-            "name": "Carol Initech",
-            "role": "supplier_admin",
-            "company_name": "Initech Solutions",
-            "supplier_company_id": sc_id,
-            "created_at": iso(now_utc()),
-        })
+async def seed_data():
+    await _seed_admin()
+    await _seed_buyer("buyer@acme.com", "Alice Buyer", "Buyer@123", "Acme Corp")
+    await _seed_supplier(
+        "supplier@globex.com", "Bob Supplier", "Supplier@123", "Globex Industries",
+        ["IT Hardware", "Office Supplies"], ["US", "EU"],
+        "Reliable supplier of IT hardware and office supplies.",
+    )
+    await _seed_supplier(
+        "supplier@initech.com", "Carol Initech", "Supplier@123", "Initech Solutions",
+        ["IT Services", "Consulting"], ["US"],
+        "IT services and software consulting.",
+    )
 
 @app.on_event("startup")
 async def on_startup():

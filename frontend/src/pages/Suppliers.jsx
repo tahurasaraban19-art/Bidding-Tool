@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useCallback } from "react";
 import { api, formatApiError } from "@/lib/api";
 import { useAuth, isAdmin } from "@/contexts/AuthContext";
 import { CheckCircle2, XCircle, Building2 } from "lucide-react";
@@ -9,11 +9,15 @@ export default function Suppliers() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
-  const load = async () => {
-    const { data } = await api.get("/suppliers");
-    setList(data);
-  };
-  useEffect(() => { load(); }, []);
+  const load = useCallback(async () => {
+    try {
+      const { data } = await api.get("/suppliers");
+      setList(data);
+    } catch (err) {
+      console.error("[suppliers] load failed:", err);
+    }
+  }, []);
+  useEffect(() => { load(); }, [load]);
 
   const setStatus = async (id, status) => {
     setBusy(true); setErr("");

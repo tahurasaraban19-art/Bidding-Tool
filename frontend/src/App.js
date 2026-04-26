@@ -21,13 +21,19 @@ function Protected({ children, allow }) {
   return <Layout>{children}</Layout>;
 }
 
+function getRootRedirect(user, loading) {
+  if (loading) return "/login";
+  return user ? "/dashboard" : "/login";
+}
+
 function Routed() {
   const { user, loading } = useAuth();
+  const rootTarget = getRootRedirect(user, loading);
   return (
     <Routes>
       <Route path="/login" element={user ? <Navigate to="/dashboard" replace /> : <Login />} />
       <Route path="/register" element={user ? <Navigate to="/dashboard" replace /> : <Register />} />
-      <Route path="/" element={<Navigate to={loading ? "/login" : (user ? "/dashboard" : "/login")} replace />} />
+      <Route path="/" element={<Navigate to={rootTarget} replace />} />
       <Route path="/dashboard" element={<Protected><Dashboard/></Protected>} />
       <Route path="/events" element={<Protected><Events/></Protected>} />
       <Route path="/events/new" element={<Protected allow={isBuyer}><EventNew/></Protected>} />

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
+import React, { createContext, useContext, useEffect, useState, useCallback, useMemo } from "react";
 import { api } from "@/lib/api";
 
 const AuthContext = createContext(null);
@@ -11,7 +11,11 @@ export function AuthProvider({ children }) {
     try {
       const { data } = await api.get("/auth/me");
       setUser(data);
-    } catch (e) {
+    } catch (err) {
+      // Anonymous (no/invalid session) is expected; only log unexpected errors.
+      if (err?.response?.status && err.response.status !== 401) {
+        console.error("[auth] fetchMe failed:", err);
+      }
       setUser(false);
     } finally {
       setLoading(false);
@@ -20,31 +24,30 @@ export function AuthProvider({ children }) {
 
   useEffect(() => { fetchMe(); }, [fetchMe]);
 
-  const login = async (email, password) => {
+  const login = useCallback(async (email, password) => {
     const { data } = await api.post("/auth/login", { email, password });
-    if (data.access_token) localStorage.setItem("bp_token", data.access_token);
     setUser(data.user);
     return data.user;
-  };
+  }, []);
 
-  const register = async (payload) => {
+  const register = useCallback(async (payload) => {
     const { data } = await api.post("/auth/register", payload);
-    if (data.access_token) localStorage.setItem("bp_token", data.access_token);
     setUser(data.user);
     return data.user;
-  };
+  }, []);
 
-  const logout = async () => {
-    try { await api.post("/auth/logout"); } catch {}
-    localStorage.removeItem("bp_token");
+  const logout = useCallback(async () => {
+    try { await api.post("/auth/logout"); }
+    catch (err) { console.error("[auth] logout failed:", err); }
     setUser(false);
-  };
+  }, []);
 
-  return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, refetch: fetchMe }}>
-      {children}
-    </AuthContext.Provider>
+  const value = useMemo(
+    () => ({ user, loading, login, register, logout, refetch: fetchMe }),
+    [user, loading, login, register, logout, fetchMe],
   );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
 export const useAuth = () => useContext(AuthContext);

@@ -9,14 +9,18 @@ export default function SupplierProfile() {
 
   useEffect(() => {
     (async () => {
-      const { data } = await api.get("/suppliers/me");
-      setMe(data);
-      setForm({
-        company_name: data.name || "",
-        description: data.description || "",
-        categories: (data.categories||[]).join(", "),
-        service_areas: (data.service_areas||[]).join(", "),
-      });
+      try {
+        const { data } = await api.get("/suppliers/me");
+        setMe(data);
+        setForm({
+          company_name: data.name || "",
+          description: data.description || "",
+          categories: (data.categories||[]).join(", "),
+          service_areas: (data.service_areas||[]).join(", "),
+        });
+      } catch (err) {
+        console.error("[supplier-profile] load failed:", err);
+      }
     })();
   }, []);
 

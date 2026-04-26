@@ -8,8 +8,12 @@ export default function Audit() {
 
   useEffect(() => {
     (async () => {
-      const { data } = await api.get("/audit-logs");
-      setLogs(data);
+      try {
+        const { data } = await api.get("/audit-logs");
+        setLogs(data);
+      } catch (err) {
+        console.error("[audit] load failed:", err);
+      }
     })();
   }, []);
 

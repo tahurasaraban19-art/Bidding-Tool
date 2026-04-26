@@ -13,8 +13,12 @@ export default function Events() {
 
   useEffect(() => {
     (async () => {
-      const { data } = await api.get("/events");
-      setEvents(data);
+      try {
+        const { data } = await api.get("/events");
+        setEvents(data);
+      } catch (err) {
+        console.error("[events] load failed:", err);
+      }
     })();
   }, []);
 

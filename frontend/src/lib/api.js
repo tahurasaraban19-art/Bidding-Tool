@@ -3,16 +3,10 @@ import axios from "axios";
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 export const API = `${BACKEND_URL}/api`;
 
+// Auth uses httpOnly + Secure + SameSite=None cookies; no token stored client-side.
 export const api = axios.create({
   baseURL: API,
   withCredentials: true,
-});
-
-// Attach Authorization header from localStorage as fallback (for browsers blocking 3rd-party cookies)
-api.interceptors.request.use((config) => {
-  const token = localStorage.getItem("bp_token");
-  if (token) config.headers.Authorization = `Bearer ${token}`;
-  return config;
 });
 
 export function formatApiError(detail) {
