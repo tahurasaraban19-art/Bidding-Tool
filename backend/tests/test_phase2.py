@@ -168,10 +168,25 @@ class TestAntiSnipe:
         assert ev2["extensions_count"] == 1, ev2
         assert ev2["ends_at"] != original_ends
 
-        # audit log records event.extended (use admin to bypass tenant filter — see code review note)
+        # audit log records event.extended (admin sees all)
         r = requests.get(f"{API}/audit-logs", headers=_h(tokens["admin"]["token"]))
         actions = [d["action"] for d in r.json() if d.get("entity_id") == eid]
         assert "event.extended" in actions, actions
+
+        # FIX-VERIFY: buyer-tenant must ALSO see event.extended even though it
+        # was triggered by a SUPPLIER (no tenant_id). audit() should resolve
+        # tenant_id from the event entity, not the actor.
+        r = requests.get(f"{API}/audit-logs", headers=_h(tokens["buyer"]["token"]))
+        assert r.status_code == 200
+        buyer_actions = [d["action"] for d in r.json() if d.get("entity_id") == eid]
+        assert "event.extended" in buyer_actions, (
+            f"Cross-tenant audit fix not applied: buyer cannot see event.extended; got {buyer_actions}"
+        )
+
+        # Same for CSV export
+        r = requests.get(f"{API}/audit-logs.csv", headers=_h(tokens["buyer"]["token"]))
+        assert r.status_code == 200
+        assert "event.extended" in r.text, "buyer CSV missing event.extended entry"
 
 
 # ---------- Override governance + Savings dependencies ----------
@@ -204,6 +219,36 @@ class TestOverrideGovernance:
                                 "reason": "short"},  # < 10 chars
                           headers=_h(tokens["buyer"]["token"]))
         assert r.status_code == 422
+
+    def test_propose_reason_whitespace_only_rejected(self, tokens, awarded_reverse):
+        """FIX-VERIFY: reason of 10 spaces (passes pydantic min_length) must be 422."""
+        eid = awarded_reverse["id"]
+        lot_id = awarded_reverse["lots"][0]["id"]
+        sup1_id = tokens["sup1"]["user"]["supplier_company_id"]
+        r = requests.post(f"{API}/events/{eid}/override/propose",
+                          json={"lot_id": lot_id,
+                                "proposed_winner_supplier_company_id": sup1_id,
+                                "reason": "          "},  # 10 spaces
+                          headers=_h(tokens["buyer"]["token"]))
+        assert r.status_code == 422, (
+            f"whitespace-only reason should be 422; got {r.status_code}: {r.text}"
+        )
+
+    def test_propose_reason_padded_is_trimmed(self, tokens, awarded_reverse):
+        """FIX-VERIFY: leading/trailing whitespace is stripped before storage."""
+        eid = awarded_reverse["id"]
+        lot_id = awarded_reverse["lots"][0]["id"]
+        sup1_id = tokens["sup1"]["user"]["supplier_company_id"]
+        padded = "   Quality concerns w/ winner   "
+        r = requests.post(f"{API}/events/{eid}/override/propose",
+                          json={"lot_id": lot_id,
+                                "proposed_winner_supplier_company_id": sup1_id,
+                                "reason": padded},
+                          headers=_h(tokens["buyer"]["token"]))
+        # Either 200 (creates a new pending) or 400 (already approved override exists from previous test)
+        if r.status_code == 200:
+            ov = r.json()["award"]["lots"][0]["override"]
+            assert ov["reason"] == padded.strip()
 
     def test_propose_supplier_must_have_bid(self, tokens, awarded_reverse):
         eid = awarded_reverse["id"]
@@ -252,11 +297,25 @@ class TestOverrideGovernance:
         assert la["winning_amount"] == 990
         assert la["override"]["decision"] == "approved"
 
-        # audit recorded (admin sees all; tenant-scoped buyer view misses cross-tenant entries — see code review)
+        # audit recorded — admin sees all
         r = requests.get(f"{API}/audit-logs", headers=_h(tokens["admin"]["token"]))
         actions = [d["action"] for d in r.json() if d.get("entity_id") == eid]
         assert "override.proposed" in actions
         assert "override.approved" in actions
+
+        # FIX-VERIFY: buyer-tenant must ALSO see override.approved + event.awarded
+        # (decided by platform_admin who has no tenant_id). audit() must resolve
+        # tenant_id from the event entity.
+        r = requests.get(f"{API}/audit-logs", headers=_h(tokens["buyer"]["token"]))
+        assert r.status_code == 200
+        buyer_actions = [d["action"] for d in r.json() if d.get("entity_id") == eid]
+        assert "override.proposed" in buyer_actions, buyer_actions
+        assert "override.approved" in buyer_actions, (
+            f"Cross-tenant audit fix not applied: buyer cannot see override.approved; got {buyer_actions}"
+        )
+        assert "event.awarded" in buyer_actions, (
+            f"Cross-tenant audit fix not applied: buyer cannot see event.awarded; got {buyer_actions}"
+        )
 
     def test_reject_path(self, tokens):
         # set up another awarded event
@@ -335,6 +394,26 @@ class TestSavings:
         assert r.status_code == 200
         assert "text/csv" in r.headers.get("content-type", "")
 
+    def test_avg_savings_pct_is_value_weighted(self, tokens):
+        """FIX-VERIFY: avg_savings_pct = total_savings/total_baseline*100,
+        not arithmetic mean of per-event savings_pct."""
+        r = requests.get(f"{API}/savings/summary", headers=_h(tokens["buyer"]["token"]))
+        assert r.status_code == 200, r.text
+        data = r.json()
+        if data["total_baseline"] == 0:
+            pytest.skip("no awarded events with baseline yet")
+        expected = round(data["total_savings"] / data["total_baseline"] * 100.0, 2)
+        assert data["avg_savings_pct"] == expected, (
+            f"Expected value-weighted pct {expected}, got {data['avg_savings_pct']}"
+        )
+        # And NOT equal to arithmetic mean (when there is variance among events)
+        per_pcts = [e["savings_pct"] for e in data["events"]]
+        if len(per_pcts) >= 2 and len(set(per_pcts)) > 1:
+            arithmetic = round(sum(per_pcts) / len(per_pcts), 2)
+            # Mostly they will differ; but it's possible to coincidentally match. Soft check.
+            # We at least guarantee the formula matches the weighted definition above.
+            assert data["avg_savings_pct"] == expected
+
     def test_savings_supplier_blocked(self, tokens):
         r = requests.get(f"{API}/savings/quarterly-report.csv",
                          headers=_h(tokens["sup1"]["token"]))
@@ -365,6 +444,20 @@ class TestAwardDocument:
         assert "text/html" in r.headers.get("content-type", "")
         assert "Award order" in r.text or "Award Order" in r.text
         assert eid in r.text
+        # default print=1 includes auto-print script
+        assert "window.print()" in r.text
+
+    def test_award_doc_print_zero_omits_script(self, tokens, awarded_reverse):
+        """FIX-VERIFY: ?print=0 must NOT include window.print() auto-print script."""
+        eid = awarded_reverse["id"]
+        r = requests.get(f"{API}/events/{eid}/award-document.html?print=0",
+                         headers=_h(tokens["buyer"]["token"]))
+        assert r.status_code == 200
+        assert "text/html" in r.headers.get("content-type", "")
+        assert "Award order" in r.text or "Award Order" in r.text
+        assert "window.print()" not in r.text, (
+            "?print=0 should suppress auto-print script"
+        )
 
     def test_award_doc_only_for_awarded(self, tokens):
         # Create a new draft event and verify award-doc returns 400

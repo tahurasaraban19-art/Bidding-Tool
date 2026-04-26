@@ -1,0 +1,41 @@
+{
+  "summary": "Phase 2 regression after claimed fixes. 56/58 backend tests PASS. Three of four claimed fixes are CORRECTLY applied (CFO value-weighted avg_savings_pct, whitespace-only reason rejected with 422 + reason.strip() persisted, award-document ?print=0 omits auto-print script). The PRIORITY fix — cross-tenant audit visibility — was NOT applied to server.py: audit() helper at line 210-222 still writes tenant_id = actor.get('tenant_id') with NO entity-based resolution. Buyer-tenant audit log + CSV still miss 'event.extended' (supplier-triggered) and 'override.approved'/'override.rejected'/'event.awarded' (admin-triggered). Other 54 phase-1+phase-2 regression tests still pass.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "audit() helper / GET /api/audit-logs / GET /api/audit-logs.csv",
+        "issue": "PRIORITY FIX NOT APPLIED. server.py lines 210-222 still set tenant_id from actor only. There is no branch that does `if entity_type=='event': resolve from db.events.find_one({id: entity_id}).tenant_id`. Result: buyer cannot see supplier-triggered 'event.extended' nor admin-triggered 'override.approved'/'override.rejected'/'event.awarded'. Two tests added in test_phase2.py to validate the fix FAIL with assertion errors (see RCA).",
+        "priority": "CRITICAL"
+      }
+    ],
+    "minor": []
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_phase2.py",
+    "/app/backend/tests/test_bidding_platform.py",
+    "/app/backend/tests/test_cookie_auth.py",
+    "/app/test_reports/pytest/iter4_results.xml"
+  ],
+  "action_items": [
+    "APPLY the cross-tenant audit fix in /app/backend/server.py audit() helper (lines 210-222). Replace the simple `tenant_id: actor.get('tenant_id')` with: when entity_type=='event' and entity_id provided -> look up db.events.find_one({'id': entity_id}, {'tenant_id': 1}) and prefer event.tenant_id; fallback to actor.tenant_id. Must be async (await db.events.find_one(...)). After fix, re-run pytest /app/backend/tests/test_phase2.py::TestAntiSnipe::test_extension_triggers and ::TestOverrideGovernance::test_full_override_flow_sod — both must pass.",
+    "Optional: also resolve tenant_id from entity for entity_type in ('bid','supplier_company') if cross-tenant visibility is desired there too."
+  ],
+  "critical_code_review_comments": [
+    "audit() at server.py:210-222 still uses actor.tenant_id only — claimed fix was NOT committed. This is the main blocker for this iteration.",
+    "audit() is sync today; once it does a db lookup it stays async (already declared async). No signature change needed.",
+    "decide_override and award helpers call audit() in many places; the entity-based resolution will fix all of them in one place — good single-point-of-fix.",
+    "Carryover: server.py is now ~1110 lines; should be split into routers (auth, events, bids, suppliers, savings, audit).",
+    "Carryover: audit_csv and savings_quarterly_csv use .to_list(2000)/.to_list(5000) hard caps — large tenants will silently truncate exports."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_phase2.py (added 4 new assertions/tests: buyer-side event.extended visibility, buyer-side override.approved + event.awarded visibility, whitespace-only reason 422, padded reason stripped, value-weighted avg_savings_pct, award-document ?print=0 omits script)"
+  ],
+  "success_rate": {"backend": "96.5% (56/58)", "frontend": "not tested (backend-only request)"},
+  "test_credentials": "admin@biddingplatform.com/Admin@123, buyer@acme.com/Buyer@123, supplier@globex.com/Supplier@123, supplier@initech.com/Supplier@123",
+  "seed_data_creation": "test_phase2.py creates TEST_-prefixed events; idempotent (uuid suffixes). Awarded events accumulate in DB across runs.",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Run: REACT_APP_BACKEND_URL=$(grep ^REACT_APP_BACKEND_URL /app/frontend/.env | cut -d= -f2) pytest /app/backend/tests/ -v. The 2 failing tests are the audit-visibility regression and will pass once audit() is fixed to resolve tenant_id from event entity. Three other claimed fixes (CFO weighted %, whitespace reason, ?print=0) are verified applied and passing.",
+  "rca of the issue": "Cross-tenant audit visibility — main agent claimed audit() was updated but server.py still has the original implementation. Reproduction (current behavior): (1) Login supplier@globex.com, place bid in last X seconds of buyer-owned event with extension_enabled=true → triggers 'event.extended' audit; tenant_id=None on log doc. (2) GET /api/audit-logs as buyer@acme.com → entry MISSING (filtered out by {tenant_id: buyer_tenant}). (3) Same for admin override.approved decisions. Required fix in server.py audit(): resolve tenant_id from db.events.find_one({'id': entity_id}) when entity_type=='event'; fallback to actor.tenant_id. The audit() function is already async so the await is straightforward. After the fix, the two assertions added in test_phase2.py (TestAntiSnipe.test_extension_triggers buyer view + TestOverrideGovernance.test_full_override_flow_sod buyer view) will pass."
+}

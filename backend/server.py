@@ -153,6 +153,11 @@ class OverrideProposeIn(BaseModel):
     proposed_winner_supplier_company_id: str
     reason: str = Field(min_length=10)
 
+    @classmethod
+    def __get_validators__(cls):
+        # Pydantic v2 uses model validators; whitespace trim handled in endpoint.
+        yield from super().__get_validators__() if hasattr(super(), "__get_validators__") else []
+
 class OverrideDecideIn(BaseModel):
     lot_id: str
     decision: Literal["approved", "rejected"]
@@ -489,6 +494,9 @@ async def propose_override(event_id: str, body: OverrideProposeIn, user: dict = 
         raise HTTPException(404)
     if ev.get("status") != "awarded":
         raise HTTPException(400, "Override can only be proposed on an awarded event")
+    reason_clean = (body.reason or "").strip()
+    if len(reason_clean) < 10:
+        raise HTTPException(422, "Reason must be at least 10 non-whitespace characters")
     award = ev.get("award") or {}
     lot_award = next((la for la in award.get("lots", []) if la["lot_id"] == body.lot_id), None)
     if not lot_award:
@@ -513,7 +521,7 @@ async def propose_override(event_id: str, body: OverrideProposeIn, user: dict = 
         "proposed_winner_supplier_company_id": proposed,
         "proposed_amount": bid["amount"],
         "proposed_bid_id": bid["id"],
-        "reason": body.reason,
+        "reason": reason_clean,
         "proposed_by": user["id"],
         "proposed_by_name": user["name"],
         "proposed_at": iso(now_utc()),
@@ -525,7 +533,7 @@ async def propose_override(event_id: str, body: OverrideProposeIn, user: dict = 
         {"id": event_id, "award.lots.lot_id": body.lot_id},
         {"$set": {"award.lots.$.override": override}},
     )
-    await audit(user, "override.proposed", "event", event_id, {"lot_id": body.lot_id, "reason": body.reason})
+    await audit(user, "override.proposed", "event", event_id, {"lot_id": body.lot_id, "reason": reason_clean})
     return await db.events.find_one({"id": event_id}, {"_id": 0})
 
 @api.post("/events/{event_id}/override/decide")
@@ -818,7 +826,8 @@ async def savings_summary(user: dict = Depends(require_buyer())):
     total_baseline = sum(r["baseline_total"] for r in by_event)
     total_final = sum(r["final_total"] for r in by_event)
     total_savings = sum(r["savings"] for r in by_event)
-    avg_pct = (sum(r["savings_pct"] for r in by_event) / len(by_event)) if by_event else 0
+    # CFO-grade: value-weighted savings rate, not arithmetic mean of per-event %.
+    weighted_pct = (total_savings / total_baseline * 100.0) if total_baseline else 0.0
     quarters_sorted = sorted(by_quarter.values(), key=lambda x: x["quarter"])
     for q_ in quarters_sorted:
         for k in ("baseline", "final", "savings"):
@@ -829,7 +838,7 @@ async def savings_summary(user: dict = Depends(require_buyer())):
         "total_baseline": round(total_baseline, 2),
         "total_final": round(total_final, 2),
         "total_savings": round(total_savings, 2),
-        "avg_savings_pct": round(avg_pct, 2),
+        "avg_savings_pct": round(weighted_pct, 2),
         "by_quarter": quarters_sorted,
         "by_type": type_totals,
         "events": by_event,
@@ -895,8 +904,8 @@ async def audit_csv(user: dict = Depends(get_current_user)):
     )
 
 @api.get("/events/{event_id}/award-document.html")
-async def award_document(event_id: str, user: dict = Depends(get_current_user)):
-    """Print-friendly Award Order HTML (browser can save as PDF)."""
+async def award_document(event_id: str, print: int = 1, user: dict = Depends(get_current_user)):
+    """Print-friendly Award Order HTML (browser can save as PDF). Pass ?print=0 to skip auto-print."""
     ev = await db.events.find_one({"id": event_id}, {"_id": 0})
     if not ev:
         raise HTTPException(404)
@@ -955,7 +964,7 @@ async def award_document(event_id: str, user: dict = Depends(get_current_user)):
     </table>
   </div>
   <div style="margin-top:32px;font-size:11px;color:#94a3b8;">This document is an immutable record generated from the auction outcome and audit trail.</div>
-  <script>setTimeout(()=>window.print(), 400);</script>
+  {"<script>setTimeout(()=>window.print(), 400);</script>" if print else ""}
 </body></html>"""
     from fastapi.responses import HTMLResponse
     return HTMLResponse(content=html)
