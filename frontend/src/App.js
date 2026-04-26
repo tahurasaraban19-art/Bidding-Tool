@@ -1,54 +1,51 @@
-import { useEffect } from "react";
-import "@/App.css";
-import { BrowserRouter, Routes, Route } from "react-router-dom";
-import axios from "axios";
+import React from "react";
+import "@/index.css";
+import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { AuthProvider, useAuth, isBuyer, isSupplier } from "@/contexts/AuthContext";
+import Layout from "@/components/Layout";
+import Login from "@/pages/Login";
+import Register from "@/pages/Register";
+import Dashboard from "@/pages/Dashboard";
+import Events from "@/pages/Events";
+import EventNew from "@/pages/EventNew";
+import EventDetail from "@/pages/EventDetail";
+import Suppliers from "@/pages/Suppliers";
+import SupplierProfile from "@/pages/SupplierProfile";
+import Audit from "@/pages/Audit";
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
-const API = `${BACKEND_URL}/api`;
+function Protected({ children, allow }) {
+  const { user, loading } = useAuth();
+  if (loading) return <div className="min-h-screen flex items-center justify-center text-slate-500 text-sm">Loading…</div>;
+  if (!user) return <Navigate to="/login" replace />;
+  if (allow && !allow(user)) return <Navigate to="/dashboard" replace />;
+  return <Layout>{children}</Layout>;
+}
 
-const Home = () => {
-  const helloWorldApi = async () => {
-    try {
-      const response = await axios.get(`${API}/`);
-      console.log(response.data.message);
-    } catch (e) {
-      console.error(e, `errored out requesting / api`);
-    }
-  };
-
-  useEffect(() => {
-    helloWorldApi();
-  }, []);
-
+function Routed() {
+  const { user, loading } = useAuth();
   return (
-    <div>
-      <header className="App-header">
-        <a
-          className="App-link"
-          href="https://emergent.sh"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <img src="https://avatars.githubusercontent.com/in/1201222?s=120&u=2686cf91179bbafbc7a71bfbc43004cf9ae1acea&v=4" />
-        </a>
-        <p className="mt-5">Building something incredible ~!</p>
-      </header>
-    </div>
-  );
-};
-
-function App() {
-  return (
-    <div className="App">
-      <BrowserRouter>
-        <Routes>
-          <Route path="/" element={<Home />}>
-            <Route index element={<Home />} />
-          </Route>
-        </Routes>
-      </BrowserRouter>
-    </div>
+    <Routes>
+      <Route path="/login" element={user ? <Navigate to="/dashboard" replace /> : <Login />} />
+      <Route path="/register" element={user ? <Navigate to="/dashboard" replace /> : <Register />} />
+      <Route path="/" element={<Navigate to={loading ? "/login" : (user ? "/dashboard" : "/login")} replace />} />
+      <Route path="/dashboard" element={<Protected><Dashboard/></Protected>} />
+      <Route path="/events" element={<Protected><Events/></Protected>} />
+      <Route path="/events/new" element={<Protected allow={isBuyer}><EventNew/></Protected>} />
+      <Route path="/events/:id" element={<Protected><EventDetail/></Protected>} />
+      <Route path="/suppliers" element={<Protected allow={isBuyer}><Suppliers/></Protected>} />
+      <Route path="/supplier-profile" element={<Protected allow={isSupplier}><SupplierProfile/></Protected>} />
+      <Route path="/audit" element={<Protected allow={(u)=>isBuyer(u)||u.role==="platform_admin"}><Audit/></Protected>} />
+      <Route path="*" element={<Navigate to="/dashboard" replace />} />
+    </Routes>
   );
 }
 
-export default App;
+export default function App() {
+  return (
+    <BrowserRouter>
+      <AuthProvider>
+        <Routed/>
+      </AuthProvider>
+    </BrowserRouter>
+  );
+}
