@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
+import { logger } from "@/lib/logger";
 
 export const REFRESH_INTERVAL_MS = 2500;
 export const BID_PULSE_MS = 1500;
@@ -28,7 +29,7 @@ export default function useEventData(id) {
       });
       if (Object.keys(newPulse).length) setPulse((p) => ({ ...p, ...newPulse }));
     } catch (apiErr) {
-      console.error("[event] load failed:", apiErr);
+      logger.error("[event] load failed:", apiErr);
       setErr(formatApiError(apiErr.response?.data?.detail) || apiErr.message);
     }
   }, [id]);
@@ -46,7 +47,7 @@ export default function useEventData(id) {
       await api.post(`/events/${id}/${action}`);
       await load();
     } catch (apiErr) {
-      console.error("[event] transition failed:", apiErr);
+      logger.error("[event] transition failed:", apiErr);
       setErr(formatApiError(apiErr.response?.data?.detail) || apiErr.message);
     } finally { setBusy(false); }
   }, [id, load]);
@@ -58,7 +59,7 @@ export default function useEventData(id) {
       await load();
       return true;
     } catch (apiErr) {
-      console.error("[event] bid failed:", apiErr);
+      logger.error("[event] bid failed:", apiErr);
       setErr(formatApiError(apiErr.response?.data?.detail) || apiErr.message);
       return false;
     } finally { setBusy(false); }

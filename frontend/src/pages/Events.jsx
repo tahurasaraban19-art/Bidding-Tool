@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "@/lib/api";
+import { logger } from "@/lib/logger";
 import { useAuth, isBuyer } from "@/contexts/AuthContext";
 import { Plus, Search } from "lucide-react";
 
@@ -17,7 +18,7 @@ export default function Events() {
         const { data } = await api.get("/events");
         setEvents(data);
       } catch (err) {
-        console.error("[events] load failed:", err);
+        logger.error("[events] load failed:", err);
       }
     })();
   }, []);

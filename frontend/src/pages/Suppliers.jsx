@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { api, formatApiError } from "@/lib/api";
+import { logger } from "@/lib/logger";
 import { useAuth, isAdmin } from "@/contexts/AuthContext";
 import { CheckCircle2, XCircle, Building2 } from "lucide-react";
 
@@ -14,7 +15,7 @@ export default function Suppliers() {
       const { data } = await api.get("/suppliers");
       setList(data);
     } catch (err) {
-      console.error("[suppliers] load failed:", err);
+      logger.error("[suppliers] load failed:", err);
     }
   }, []);
   useEffect(() => { load(); }, [load]);

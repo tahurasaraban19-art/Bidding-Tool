@@ -494,42 +494,32 @@ async def award_event(event_id: str, user: dict = Depends(get_current_user)):
     return await db.events.find_one({"id": event_id}, {"_id": 0})
 
 # ---------- Override Governance ----------
-@api.post("/events/{event_id}/override/propose")
-async def propose_override(event_id: str, body: OverrideProposeIn, user: dict = Depends(require_buyer())):
-    """Award Committee proposes overriding the auto-winner with reason."""
-    ev = await db.events.find_one({"id": event_id}, {"_id": 0})
-    if not ev:
-        raise HTTPException(404)
+def _validate_override_proposal_basics(ev: dict, lot_id: str, reason: str):
+    """Returns (lot_award, reason_clean) or raises."""
     if ev.get("status") != "awarded":
         raise HTTPException(400, "Override can only be proposed on an awarded event")
-    reason_clean = (body.reason or "").strip()
+    reason_clean = (reason or "").strip()
     if len(reason_clean) < 10:
         raise HTTPException(422, "Reason must be at least 10 non-whitespace characters")
     award = ev.get("award") or {}
-    lot_award = next((la for la in award.get("lots", []) if la["lot_id"] == body.lot_id), None)
+    lot_award = next((la for la in award.get("lots", []) if la["lot_id"] == lot_id), None)
     if not lot_award:
         raise HTTPException(404, "Lot award not found")
     if lot_award.get("override") and lot_award["override"].get("decision") == "approved":
         raise HTTPException(400, "An approved override already exists for this lot")
+    return lot_award, reason_clean
 
-    proposed = body.proposed_winner_supplier_company_id
-    # Validate proposed supplier had a bid in this lot
-    bid = await db.bids.find_one({
-        "event_id": event_id, "lot_id": body.lot_id, "supplier_company_id": proposed,
-    }, {"_id": 0})
-    if not bid:
-        raise HTTPException(400, "Proposed supplier has no bid for this lot")
-
+def _build_override_doc(*, lot_award: dict, proposed_supplier_id: str, proposed_bid: dict,
+                        reason: str, user: dict) -> dict:
     auto_amt = lot_award.get("auto_winner_amount") or 0
-    delta = bid["amount"] - auto_amt
+    delta = proposed_bid["amount"] - auto_amt
     delta_pct = (delta / auto_amt * 100.0) if auto_amt else None
-
-    override = {
+    return {
         "id": str(uuid.uuid4()),
-        "proposed_winner_supplier_company_id": proposed,
-        "proposed_amount": bid["amount"],
-        "proposed_bid_id": bid["id"],
-        "reason": reason_clean,
+        "proposed_winner_supplier_company_id": proposed_supplier_id,
+        "proposed_amount": proposed_bid["amount"],
+        "proposed_bid_id": proposed_bid["id"],
+        "reason": reason,
         "proposed_by": user["id"],
         "proposed_by_name": user["name"],
         "proposed_at": iso(now_utc()),
@@ -537,6 +527,27 @@ async def propose_override(event_id: str, body: OverrideProposeIn, user: dict = 
         "variance_amount": delta,
         "variance_pct": delta_pct,
     }
+
+@api.post("/events/{event_id}/override/propose")
+async def propose_override(event_id: str, body: OverrideProposeIn, user: dict = Depends(require_buyer())):
+    """Award Committee proposes overriding the auto-winner with reason."""
+    ev = await db.events.find_one({"id": event_id}, {"_id": 0})
+    if not ev:
+        raise HTTPException(404)
+    lot_award, reason_clean = _validate_override_proposal_basics(ev, body.lot_id, body.reason)
+
+    proposed = body.proposed_winner_supplier_company_id
+    bid = await db.bids.find_one(
+        {"event_id": event_id, "lot_id": body.lot_id, "supplier_company_id": proposed},
+        {"_id": 0},
+    )
+    if not bid:
+        raise HTTPException(400, "Proposed supplier has no bid for this lot")
+
+    override = _build_override_doc(
+        lot_award=lot_award, proposed_supplier_id=proposed,
+        proposed_bid=bid, reason=reason_clean, user=user,
+    )
     await db.events.update_one(
         {"id": event_id, "award.lots.lot_id": body.lot_id},
         {"$set": {"award.lots.$.override": override}},
@@ -807,6 +818,29 @@ def _compute_event_savings(ev: dict) -> dict:
         "lots": rows,
     }
 
+def _empty_type_buckets() -> dict:
+    return {
+        "reverse": {"baseline": 0, "final": 0, "savings": 0, "events": 0},
+        "forward": {"baseline": 0, "final": 0, "savings": 0, "events": 0},
+    }
+
+def _accumulate_savings_buckets(by_event: list) -> tuple:
+    by_quarter: dict = {}
+    type_totals = _empty_type_buckets()
+    for r in by_event:
+        qkey = r["quarter"] or "unknown"
+        b = by_quarter.setdefault(qkey, {"quarter": qkey, "baseline": 0, "final": 0, "savings": 0, "events": 0})
+        b["baseline"] += r["baseline_total"]
+        b["final"] += r["final_total"]
+        b["savings"] += r["savings"]
+        b["events"] += 1
+        bucket = type_totals.get(r["auction_type"], type_totals["reverse"])
+        bucket["baseline"] += r["baseline_total"]
+        bucket["final"] += r["final_total"]
+        bucket["savings"] += r["savings"]
+        bucket["events"] += 1
+    return by_quarter, type_totals
+
 @api.get("/savings/summary")
 async def savings_summary(user: dict = Depends(require_buyer())):
     q = {"status": "awarded"}
@@ -815,27 +849,14 @@ async def savings_summary(user: dict = Depends(require_buyer())):
     events = await db.events.find(q, {"_id": 0}).sort("awarded_at", -1).to_list(2000)
 
     by_event = [_compute_event_savings(ev) for ev in events]
-    by_quarter = {}
-    type_totals = {"reverse": {"baseline": 0, "final": 0, "savings": 0, "events": 0},
-                   "forward": {"baseline": 0, "final": 0, "savings": 0, "events": 0}}
-    for r in by_event:
-        qkey = r["quarter"] or "unknown"
-        b = by_quarter.setdefault(qkey, {"quarter": qkey, "baseline": 0, "final": 0, "savings": 0, "events": 0})
-        b["baseline"] += r["baseline_total"]
-        b["final"] += r["final_total"]
-        b["savings"] += r["savings"]
-        b["events"] += 1
-        t = type_totals[r["auction_type"] if r["auction_type"] in type_totals else "reverse"]
-        t["baseline"] += r["baseline_total"]
-        t["final"] += r["final_total"]
-        t["savings"] += r["savings"]
-        t["events"] += 1
+    by_quarter, type_totals = _accumulate_savings_buckets(by_event)
 
     total_baseline = sum(r["baseline_total"] for r in by_event)
     total_final = sum(r["final_total"] for r in by_event)
     total_savings = sum(r["savings"] for r in by_event)
     # CFO-grade: value-weighted savings rate, not arithmetic mean of per-event %.
     weighted_pct = (total_savings / total_baseline * 100.0) if total_baseline else 0.0
+
     quarters_sorted = sorted(by_quarter.values(), key=lambda x: x["quarter"])
     for q_ in quarters_sorted:
         for k in ("baseline", "final", "savings"):
@@ -911,35 +932,32 @@ async def audit_csv(user: dict = Depends(get_current_user)):
         headers={"Content-Disposition": 'attachment; filename="audit-log.csv"'},
     )
 
-@api.get("/events/{event_id}/award-document.html")
-async def award_document(event_id: str, print: int = 1, user: dict = Depends(get_current_user)):
-    """Print-friendly Award Order HTML (browser can save as PDF). Pass ?print=0 to skip auto-print."""
-    ev = await db.events.find_one({"id": event_id}, {"_id": 0})
-    if not ev:
-        raise HTTPException(404)
-    if ev.get("status") != "awarded":
-        raise HTTPException(400, "Event is not awarded")
-    sc_ids = list({la.get("winner_supplier_company_id") for la in ev["award"]["lots"] if la.get("winner_supplier_company_id")})
-    scs = await db.supplier_companies.find({"id": {"$in": sc_ids}}, {"_id": 0}).to_list(500) if sc_ids else []
-    sc_map = {s["id"]: s["name"] for s in scs}
-
-    rows_html = ""
-    total = 0.0
-    for la in ev["award"]["lots"]:
-        winner = sc_map.get(la.get("winner_supplier_company_id"), "—")
-        amt = la.get("winning_amount") or 0
-        total += amt
-        ov = la.get("override")
-        ov_html = ""
-        if ov and ov.get("decision") == "approved":
-            ov_html = f'<div style="font-size:11px;color:#7c3aed;margin-top:4px;">OVERRIDE applied — reason: {ov.get("reason","")}</div>'
-        rows_html += f"""
+def _award_doc_row(la: dict, currency: str, sc_map: dict) -> tuple:
+    """Returns (row_html, amount). Pure formatting helper."""
+    winner = sc_map.get(la.get("winner_supplier_company_id"), "—")
+    amt = la.get("winning_amount") or 0
+    ov = la.get("override")
+    ov_html = ""
+    if ov and ov.get("decision") == "approved":
+        ov_html = (
+            f'<div style="font-size:11px;color:#7c3aed;margin-top:4px;">'
+            f'OVERRIDE applied — reason: {ov.get("reason", "")}</div>'
+        )
+    row = f"""
             <tr>
               <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{la['lot_name']}{ov_html}</td>
               <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{winner}</td>
-              <td style="padding:10px;border-bottom:1px solid #e2e8f0;text-align:right;font-family:monospace;">{ev.get('currency','USD')} {amt:,.2f}</td>
+              <td style="padding:10px;border-bottom:1px solid #e2e8f0;text-align:right;font-family:monospace;">{currency} {amt:,.2f}</td>
             </tr>"""
-    html = f"""<!doctype html>
+    return row, amt
+
+def _render_award_doc_html(ev: dict, sc_map: dict, *, with_print_script: bool) -> str:
+    currency = ev.get("currency", "USD")
+    rows = [_award_doc_row(la, currency, sc_map) for la in ev["award"]["lots"]]
+    rows_html = "".join(r[0] for r in rows)
+    total = sum(r[1] for r in rows)
+    print_script = "<script>setTimeout(()=>window.print(), 400);</script>" if with_print_script else ""
+    return f"""<!doctype html>
 <html><head><meta charset="utf-8"/><title>Award Order — {ev.get('title','')}</title>
 <style>
   body {{ font-family: 'IBM Plex Sans', -apple-system, sans-serif; color:#0a0a0a; max-width:820px; margin:40px auto; padding:0 24px; }}
@@ -956,7 +974,7 @@ async def award_document(event_id: str, print: int = 1, user: dict = Depends(get
       <div style="font-size:11px;letter-spacing:0.16em;text-transform:uppercase;color:#1d4ed8;font-weight:600;">Award order</div>
       <h1>{ev.get('title','Event')}</h1>
       <div class="meta">Event ID: <code>{ev['id']}</code></div>
-      <div class="meta">Type: {ev.get('auction_type','reverse').upper()} · Currency: {ev.get('currency','USD')}</div>
+      <div class="meta">Type: {ev.get('auction_type','reverse').upper()} · Currency: {currency}</div>
       <div class="meta">Awarded at: {ev.get('awarded_at','')}</div>
     </div>
     <div style="text-align:right;font-size:11px;color:#64748b;">BIDDING PLATFORM V3<br/>Award document</div>
@@ -967,13 +985,26 @@ async def award_document(event_id: str, print: int = 1, user: dict = Depends(get
       <tbody>{rows_html}</tbody>
       <tfoot>
         <tr><td colspan="2" style="padding:14px 10px;text-align:right;" class="total">Total</td>
-        <td style="padding:14px 10px;text-align:right;font-family:monospace;" class="total">{ev.get('currency','USD')} {total:,.2f}</td></tr>
+        <td style="padding:14px 10px;text-align:right;font-family:monospace;" class="total">{currency} {total:,.2f}</td></tr>
       </tfoot>
     </table>
   </div>
   <div style="margin-top:32px;font-size:11px;color:#94a3b8;">This document is an immutable record generated from the auction outcome and audit trail.</div>
-  {"<script>setTimeout(()=>window.print(), 400);</script>" if print else ""}
+  {print_script}
 </body></html>"""
+
+@api.get("/events/{event_id}/award-document.html")
+async def award_document(event_id: str, print: int = 1, user: dict = Depends(get_current_user)):
+    """Print-friendly Award Order HTML (browser can save as PDF). Pass ?print=0 to skip auto-print."""
+    ev = await db.events.find_one({"id": event_id}, {"_id": 0})
+    if not ev:
+        raise HTTPException(404)
+    if ev.get("status") != "awarded":
+        raise HTTPException(400, "Event is not awarded")
+    sc_ids = list({la.get("winner_supplier_company_id") for la in ev["award"]["lots"] if la.get("winner_supplier_company_id")})
+    scs = await db.supplier_companies.find({"id": {"$in": sc_ids}}, {"_id": 0}).to_list(500) if sc_ids else []
+    sc_map = {s["id"]: s["name"] for s in scs}
+    html = _render_award_doc_html(ev, sc_map, with_print_script=bool(print))
     from fastapi.responses import HTMLResponse
     return HTMLResponse(content=html)
 

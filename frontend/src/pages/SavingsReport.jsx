@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "@/lib/api";
+import { logger } from "@/lib/logger";
 
 const fmt = (n, c = "USD") =>
   n == null ? "—" : new Intl.NumberFormat("en-US", { style: "currency", currency: c, maximumFractionDigits: 0 }).format(n);
@@ -18,7 +19,7 @@ export default function SavingsReport() {
         // auto-trigger print after a short delay
         setTimeout(() => window.print(), 600);
       } catch (err) {
-        console.error("[savings-report] load failed:", err);
+        logger.error("[savings-report] load failed:", err);
       }
     })();
   }, []);

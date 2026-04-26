@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "@/lib/api";
+import { logger } from "@/lib/logger";
 import { useAuth, isBuyer, isSupplier } from "@/contexts/AuthContext";
 import { ArrowRight, Activity, FileEdit, CheckCircle2, Trophy, Users2, Inbox, Radio, Gavel } from "lucide-react";
 
@@ -32,7 +33,7 @@ export default function Dashboard() {
         setStats(s.data);
         setEvents(e.data.slice(0, 6));
       } catch (err) {
-        console.error("[dashboard] failed to load:", err);
+        logger.error("[dashboard] failed to load:", err);
       }
     })();
     return () => { cancelled = true; };

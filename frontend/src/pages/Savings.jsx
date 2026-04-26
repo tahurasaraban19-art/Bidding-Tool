@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { api, API } from "@/lib/api";
+import { logger } from "@/lib/logger";
 import {
   TrendingDown, TrendingUp, FileSpreadsheet, Printer,
   DollarSign, Activity, BadgePercent,
@@ -37,7 +38,7 @@ export default function Savings() {
         setData(data);
         if (data.by_quarter?.length) setQuarter(data.by_quarter[data.by_quarter.length - 1].quarter);
       } catch (err) {
-        console.error("[savings] load failed:", err);
+        logger.error("[savings] load failed:", err);
       }
     })();
   }, []);
@@ -106,8 +107,8 @@ export default function Savings() {
                 <Bar dataKey="baseline" name="Baseline" fill="#94a3b8" />
                 <Bar dataKey="final" name="Final" fill="#1d4ed8" />
                 <Bar dataKey="savings" name="Savings">
-                  {data.by_quarter.map((q, i) => (
-                    <Cell key={i} fill={q.savings >= 0 ? "#16a34a" : "#dc2626"} />
+                  {data.by_quarter.map((q) => (
+                    <Cell key={q.quarter} fill={q.savings >= 0 ? "#16a34a" : "#dc2626"} />
                   ))}
                 </Bar>
               </BarChart>

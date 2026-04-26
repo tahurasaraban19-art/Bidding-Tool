@@ -3,6 +3,7 @@ import { useParams, Link } from "react-router-dom";
 import { useAuth, isBuyer, isSupplier } from "@/contexts/AuthContext";
 import { ArrowLeft, Clock, Users2, AlertCircle, FileText, Zap } from "lucide-react";
 import { api, formatApiError, API } from "@/lib/api";
+import { logger } from "@/lib/logger";
 import Countdown from "./event-detail/Countdown";
 import LotPanel from "./event-detail/LotPanel";
 import OverrideDialog from "./event-detail/OverrideDialog";
@@ -50,7 +51,7 @@ export default function EventDetail() {
         const m = {}; s.data.forEach(x => { m[x.id] = x.name; });
         setSuppliersMap(m);
       } catch (e) {
-        console.error("[event] post-award fetch failed:", e);
+        logger.error("[event] post-award fetch failed:", e);
       }
     })();
   }, [ev, id, buyer]);

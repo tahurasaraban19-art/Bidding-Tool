@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
+import { logger } from "@/lib/logger";
 import { Save, Building2 } from "lucide-react";
 
 export default function SupplierProfile() {
@@ -19,7 +20,7 @@ export default function SupplierProfile() {
           service_areas: (data.service_areas||[]).join(", "),
         });
       } catch (err) {
-        console.error("[supplier-profile] load failed:", err);
+        logger.error("[supplier-profile] load failed:", err);
       }
     })();
   }, []);

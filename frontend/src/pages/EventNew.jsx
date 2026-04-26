@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, formatApiError } from "@/lib/api";
+import { logger } from "@/lib/logger";
 import { ArrowLeft, ArrowRight, Plus, Trash2, CheckCircle2 } from "lucide-react";
 
 function StepNumber({ index, currentStep }) {
@@ -52,7 +53,7 @@ export default function EventNew() {
         const { data } = await api.get("/suppliers");
         setSuppliers(data.filter(s => s.status === "approved"));
       } catch (err) {
-        console.error("[event-new] failed to load suppliers:", err);
+        logger.error("[event-new] failed to load suppliers:", err);
       }
     })();
   }, []);

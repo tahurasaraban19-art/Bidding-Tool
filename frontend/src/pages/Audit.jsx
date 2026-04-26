@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { api, API } from "@/lib/api";
+import { logger } from "@/lib/logger";
 import { Search, FileSpreadsheet } from "lucide-react";
 
 export default function Audit() {
@@ -12,7 +13,7 @@ export default function Audit() {
         const { data } = await api.get("/audit-logs");
         setLogs(data);
       } catch (err) {
-        console.error("[audit] load failed:", err);
+        logger.error("[audit] load failed:", err);
       }
     })();
   }, []);

@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, useCallback, useMemo } from "react";
 import { api } from "@/lib/api";
+import { logger } from "@/lib/logger";
 
 const AuthContext = createContext(null);
 
@@ -14,7 +15,7 @@ export function AuthProvider({ children }) {
     } catch (err) {
       // Anonymous (no/invalid session) is expected; only log unexpected errors.
       if (err?.response?.status && err.response.status !== 401) {
-        console.error("[auth] fetchMe failed:", err);
+        logger.error("[auth] fetchMe failed:", err);
       }
       setUser(false);
     } finally {
@@ -38,7 +39,7 @@ export function AuthProvider({ children }) {
 
   const logout = useCallback(async () => {
     try { await api.post("/auth/logout"); }
-    catch (err) { console.error("[auth] logout failed:", err); }
+    catch (err) { logger.error("[auth] logout failed:", err); }
     setUser(false);
   }, []);
 
