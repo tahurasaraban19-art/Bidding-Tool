@@ -63,8 +63,19 @@ Build the Bidding Platform V3 from the provided developer kit. User asked the pr
 - Advanced search (Elasticsearch), localization, accessibility (WCAG 2.1 AA)
 
 ## What's Implemented (Phase 1 — 2026-01-26)
-- Backend: 35 e2e tests passing (auth, suppliers, lifecycle, SoD, bids, masking, award, audit, stats)
+- Backend: 39 e2e tests passing (35 lifecycle + auth + suppliers + audit + stats, plus 4 cookie-only auth regression tests after refactor)
 - Frontend: Login (with quick-test buttons), Register (buyer/supplier), Dashboard, Events list, Event Wizard, Event Detail (live bidding + lifecycle actions + countdown), Suppliers (approve/reject), Supplier Profile, Audit Log
+
+## Code Quality (Refactor — 2026-01-26)
+- Auth uses **httpOnly+Secure+SameSite=None cookies only** (localStorage Bearer fallback removed)
+- `AuthContext` value memoized via `useMemo`; `login`/`register`/`logout` wrapped in `useCallback`
+- `EventDetail` decomposed into `Countdown`, `LotPanel`, `BidForm`, `Leaderboard` sub-components + `useEventData` custom hook + `eventActions.js` lookup
+- `EventNew` uses stable lot keys (UUID `_key`) and `StepNumber` sub-component (no more nested ternaries)
+- Magic numbers extracted to named constants (`REFRESH_INTERVAL_MS`, `BID_PULSE_MS`, `COUNTDOWN_TICK_MS`)
+- All silent `catch {}` blocks now log errors with contextual prefixes
+- Backend helpers extracted: `_calc_min_decrement`, `_current_best_amount`, `_validate_bid_amount`, `_build_lot_leaderboard`, `_bid_entry_for_buyer`, `_bid_entry_for_supplier`, `_seed_admin`, `_seed_buyer`, `_seed_supplier`
+- `current_best` snapshot now recomputed authoritatively per-bid (no blind overwrite)
+- ruff + ESLint clean
 
 ## Backlog (Prioritized)
 - P0 (Phase 2): Override governance + reason capture, anti-snipe extension, WebSocket realtime, Email notifications, Forward auctions
