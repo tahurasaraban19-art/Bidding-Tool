@@ -977,7 +977,10 @@ async def savings_summary(user: dict = Depends(require_buyer())):
     q = {"status": "awarded"}
     if user["role"] != "platform_admin":
         q["tenant_id"] = user.get("tenant_id")
-    events = await db.events.find(q, {"_id": 0}).sort("awarded_at", -1).to_list(2000)
+    events = await db.events.find(q, {
+        "_id": 0, "id": 1, "title": 1, "auction_type": 1, "currency": 1,
+        "awarded_at": 1, "lots": 1, "award": 1, "tenant_id": 1,
+    }).sort("awarded_at", -1).to_list(2000)
 
     by_event = [_compute_event_savings(ev) for ev in events]
     by_quarter, type_totals = _accumulate_savings_buckets(by_event)
@@ -1474,7 +1477,9 @@ async def supplier_scorecards(user: dict = Depends(require_buyer())):
     q = {"status": "awarded"}
     if user["role"] != "platform_admin":
         q["tenant_id"] = user.get("tenant_id")
-    events = await db.events.find(q, {"_id": 0}).to_list(2000)
+    events = await db.events.find(q, {
+        "_id": 0, "id": 1, "invited_supplier_company_ids": 1, "award": 1,
+    }).to_list(2000)
     sc_stats: dict = {}
     for ev in events:
         for sid in ev.get("invited_supplier_company_ids", []):
@@ -1510,7 +1515,7 @@ async def override_rate(user: dict = Depends(require_buyer())):
     q = {"status": "awarded"}
     if user["role"] != "platform_admin":
         q["tenant_id"] = user.get("tenant_id")
-    events = await db.events.find(q, {"_id": 0}).to_list(2000)
+    events = await db.events.find(q, {"_id": 0, "id": 1, "award": 1}).to_list(2000)
     total_lots = 0
     overridden = 0
     proposed = 0
