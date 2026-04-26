@@ -292,7 +292,7 @@ class TestWebSocket:
         eid = ev["id"]
         lot_id = ev["lots"][0]["id"]
         sup_id = tokens["sup2"]["user"]["supplier_company_id"]
-        ws_url = f"{WS_BASE}/ws/events/{eid}"
+        ws_url = f"{WS_BASE}/api/ws/events/{eid}"
 
         try:
             async with websockets.connect(ws_url, open_timeout=10) as ws:

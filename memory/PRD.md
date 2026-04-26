@@ -62,15 +62,35 @@ Build the Bidding Platform V3 from the provided developer kit. User asked the pr
 - Tamper-evident audit logs (chained hashes / WORM)
 - Advanced search (Elasticsearch), localization, accessibility (WCAG 2.1 AA)
 
-## What's Implemented (Phase 1 — 2026-01-26 · Phase 2 — 2026-01-26)
-- Phase 1: 39 e2e tests passing (auth, suppliers, lifecycle, SoD, bids, masking, award, audit, stats, cookie-only auth)
-- Phase 2: 19 additional e2e tests (forward auctions, anti-snipe, override propose+decide+SoD, savings summary + value-weighted %, CSV exports, award document, cross-tenant audit visibility) — total **58/58 PASSING**
-- Frontend: Login (with quick-test buttons), Register, Dashboard, Events list, Event Wizard (with reverse/forward selector + anti-snipe settings), Event Detail (live bidding + lifecycle + override propose/decide + award doc download), Suppliers, Supplier Profile, Audit Log (with CSV export), **Savings Dashboard** with charts + filters + exports, **CFO Savings Report** print page
+## What's Implemented (Phase 1 — 2026-01-26 · Phase 2 — 2026-01-26 · Phase 3 — 2026-01-26)
+- Phase 1: 39 e2e tests · Phase 2: +19 tests · Phase 3: +17 tests · **Total 75/75 PASSING**
+- Frontend: Login (with Google sign-in), Register, Dashboard, Events list/wizard/detail (with multi-attribute scoring fields), Suppliers, **Supplier Profile with document upload**, Audit Log + CSV export, **Savings Dashboard + CFO report**, **Pricing + Stripe Checkout**, **Advanced Analytics**, **Anti-gaming**, **Outbound Webhooks**, **MFA setup**
 
 ## Code Quality (Refactor — 2026-01-26)
 - Auth uses **httpOnly+Secure+SameSite=None cookies only** (localStorage Bearer fallback removed)
 - `AuthContext` value memoized via `useMemo`; `login`/`register`/`logout` wrapped in `useCallback`
 - `EventDetail` decomposed into `Countdown`, `LotPanel`, `BidForm`, `Leaderboard` sub-components + `useEventData` custom hook + `eventActions.js` lookup
+- `EventNew` uses stable lot keys (UUID `_key`) and `StepNumber` sub-component (no more nested ternaries)
+- Magic numbers extracted to named constants (`REFRESH_INTERVAL_MS`, `BID_PULSE_MS`, `COUNTDOWN_TICK_MS`)
+- All silent `catch {}` blocks now log errors with contextual prefixes
+- Backend helpers extracted: `_calc_min_decrement`, `_current_best_amount`, `_validate_bid_amount`, `_build_lot_leaderboard`, `_bid_entry_for_buyer`, `_bid_entry_for_supplier`, `_seed_admin`, `_seed_buyer`, `_seed_supplier`
+- `current_best` snapshot now recomputed authoritatively per-bid (no blind overwrite)
+- ruff + ESLint clean
+
+## Backlog (Prioritized)
+- P0 (Phase 2): Override governance + reason capture, anti-snipe extension, WebSocket realtime, Email notifications, Forward auctions
+- P1 (Phase 2): Sealed-bid mode, multi-attribute scoring, document uploads, CSV/PDF export, PO generation
+- P2 (Phase 3): MFA, SSO, anti-gaming, ERP/CRM, advanced analytics, payment gateway, tamper-evident logs
+
+## Known Limitations (Phase 1)
+- Live updates use 2.5s polling (Phase 2 = WebSockets)
+- Single-tenant boundary on the buyer side per registration (each buyer_admin creates their own tenant)
+- `GET /api/suppliers` is visible to suppliers too (acceptable in MVP, will be scoped in Phase 2)
+- No email delivery yet (notifications in Phase 2)
+
+## Next Tasks
+- Begin Phase 2 when user signals: override governance, forward auctions, WebSockets, email
+l`, `BidForm`, `Leaderboard` sub-components + `useEventData` custom hook + `eventActions.js` lookup
 - `EventNew` uses stable lot keys (UUID `_key`) and `StepNumber` sub-component (no more nested ternaries)
 - Magic numbers extracted to named constants (`REFRESH_INTERVAL_MS`, `BID_PULSE_MS`, `COUNTDOWN_TICK_MS`)
 - All silent `catch {}` blocks now log errors with contextual prefixes

@@ -1225,18 +1225,20 @@ async def delete_webhook(sub_id: str, user: dict = Depends(require_buyer())):
     return {"ok": True}
 
 # ---------- WebSocket Live Bidding ----------
-@app.websocket("/ws/events/{event_id}")
+@app.websocket("/api/ws/events/{event_id}")
 async def ws_event(websocket: WebSocket, event_id: str):
     room = f"event:{event_id}"
     await ws_manager.connect(room, websocket)
     try:
-        # keep alive — clients only listen
         while True:
             try:
                 await asyncio.wait_for(websocket.receive_text(), timeout=30)
             except asyncio.TimeoutError:
                 await websocket.send_json({"type": "ping"})
     except WebSocketDisconnect:
+        ws_manager.disconnect(room, websocket)
+    except Exception as e:
+        logger.warning(f"[ws] event handler error: {e}")
         ws_manager.disconnect(room, websocket)
 
 # ---------- MFA (Email OTP — stubbed delivery) ----------
@@ -1379,9 +1381,19 @@ async def billing_checkout_status(session_id: str, request: Request, user: dict 
     from emergentintegrations.payments.stripe.checkout import StripeCheckout
     host_url = str(request.base_url).rstrip("/")
     sc = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=f"{host_url}/api/webhook/stripe")
-    st = await sc.get_checkout_status(session_id)
-    # Idempotent update
     rec = await db.payment_transactions.find_one({"session_id": session_id})
+    try:
+        st = await sc.get_checkout_status(session_id)
+    except Exception as e:
+        logger.warning(f"[billing] get_checkout_status failed for {session_id}: {e}")
+        # Graceful: return last-known state instead of 500
+        if rec:
+            return {"payment_status": rec.get("payment_status", "unknown"),
+                    "status": rec.get("status", "unknown"),
+                    "amount_total": rec.get("amount"),
+                    "currency": rec.get("currency"),
+                    "error": "upstream_unavailable"}
+        return {"payment_status": "unknown", "status": "unknown", "error": "upstream_unavailable"}
     already_paid = rec and rec.get("payment_status") == "paid"
     update = {"payment_status": st.payment_status, "status": st.status, "updated_at": iso(now_utc())}
     await db.payment_transactions.update_one({"session_id": session_id}, {"$set": update})

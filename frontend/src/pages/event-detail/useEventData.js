@@ -9,7 +9,7 @@ function wsUrl(eventId) {
   const backend = process.env.REACT_APP_BACKEND_URL || "";
   const proto = backend.startsWith("https") ? "wss" : "ws";
   const host = backend.replace(/^https?:\/\//, "");
-  return `${proto}://${host}/ws/events/${eventId}`;
+  return `${proto}://${host}/api/ws/events/${eventId}`;
 }
 
 export default function useEventData(id) {

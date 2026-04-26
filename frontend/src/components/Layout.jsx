@@ -44,7 +44,7 @@ export default function Layout({ children }) {
           </div>
           <div>
             <div className="font-display font-bold text-[15px] tracking-tight">BiddingPlatform</div>
-            <div className="text-[10px] uppercase tracking-widest text-slate-500">v3 — Phase 2</div>
+            <div className="text-[10px] uppercase tracking-widest text-slate-500">v3 — Phase 3</div>
           </div>
         </div>
 
