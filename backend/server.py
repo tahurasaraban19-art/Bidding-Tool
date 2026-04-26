@@ -1669,10 +1669,19 @@ async def on_shutdown():
 # ---------- App wiring ----------
 app.include_router(api)
 
-frontend_url = os.environ.get("FRONTEND_URL", "http://localhost:3000")
+cors_origins_env = os.environ.get("CORS_ORIGINS", "*")
+if cors_origins_env.strip() == "*":
+    allow_origins = ["*"]
+else:
+    allow_origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
+    # Always allow our own preview/prod frontend URL if configured.
+    fe = os.environ.get("FRONTEND_URL", "").strip()
+    if fe and fe not in allow_origins:
+        allow_origins.append(fe)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[frontend_url, "http://localhost:3000"],
+    allow_origins=allow_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
