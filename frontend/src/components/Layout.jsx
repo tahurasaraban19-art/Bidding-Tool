@@ -4,6 +4,7 @@ import { useAuth, isBuyer, isSupplier, isAdmin } from "@/contexts/AuthContext";
 import {
   Gavel, LayoutDashboard, ListChecks, Users, FileText,
   LogOut, Building2, ShieldCheck, Plus, TrendingDown,
+  BarChart3, ShieldAlert, Webhook, CreditCard, KeyRound,
 } from "lucide-react";
 
 function NavItem({ to, icon: Icon, label, testId }) {
@@ -53,11 +54,16 @@ export default function Layout({ children }) {
           <NavItem to="/events" icon={ListChecks} label="Events" testId="nav-events" />
           {buyer && <NavItem to="/events/new" icon={Plus} label="New Event" testId="nav-new-event" />}
           {buyer && <NavItem to="/savings" icon={TrendingDown} label="Savings" testId="nav-savings" />}
+          {buyer && <NavItem to="/analytics" icon={BarChart3} label="Analytics" testId="nav-analytics" />}
           {buyer && <NavItem to="/suppliers" icon={Users} label="Suppliers" testId="nav-suppliers" />}
+          {buyer && <NavItem to="/anti-gaming" icon={ShieldAlert} label="Anti-gaming" testId="nav-anti-gaming" />}
+          {buyer && <NavItem to="/webhooks" icon={Webhook} label="Webhooks" testId="nav-webhooks" />}
+          {buyer && <NavItem to="/pricing" icon={CreditCard} label="Pricing" testId="nav-pricing" />}
           {supplier && <NavItem to="/supplier-profile" icon={Building2} label="Company Profile" testId="nav-supplier-profile" />}
           {(buyer || isAdmin(user)) && (
             <NavItem to="/audit" icon={FileText} label="Audit Log" testId="nav-audit" />
           )}
+          <NavItem to="/mfa" icon={KeyRound} label="MFA" testId="nav-mfa" />
         </nav>
 
         <div className="border-t border-slate-200 p-4">

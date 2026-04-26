@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="3" skipped="0" tests="17" time="34.965" timestamp="2026-04-26T08:52:46.161609+00:00" hostname="agent-env-ffa55164-180c-4a3f-a161-b992455e2b7e"><testcase classname="backend.tests.test_phase3.TestAuditChain" name="test_chain_validates_sha256_and_prev_hash" time="2.628"><failure message="KeyError: 'prev_hash'">backend/tests/test_phase3.py:111: in test_chain_validates_sha256_and_prev_hash
+    "created_at": log["created_at"], "prev_hash": log["prev_hash"],
+                                                  ^^^^^^^^^^^^^^^^
+E   KeyError: 'prev_hash'</failure></testcase><testcase classname="backend.tests.test_phase3.TestMultiAttributeScoring" name="test_weighted_award_picks_high_quality_over_lowest_price" time="0.945" /><testcase classname="backend.tests.test_phase3.TestMultiAttributeScoring" name="test_default_reverse_picks_lowest" time="0.959" /><testcase classname="backend.tests.test_phase3.TestAntiGaming" name="test_velocity_limit_429" time="1.645" /><testcase classname="backend.tests.test_phase3.TestAntiGaming" name="test_anti_gaming_summary" time="0.100" /><testcase classname="backend.tests.test_phase3.TestSupplierDocuments" name="test_upload_list_fetch_delete" time="0.535" /><testcase classname="backend.tests.test_phase3.TestSupplierDocuments" name="test_oversize_413" time="0.412" /><testcase classname="backend.tests.test_phase3.TestWebhooks" name="test_create_list_delete" time="0.325" /><testcase classname="backend.tests.test_phase3.TestWebhooks" name="test_webhook_fires_with_hmac_sig" time="3.665" /><testcase classname="backend.tests.test_phase3.TestWebSocket" name="test_ws_accepts_and_receives_bid_event" time="21.475"><failure message="Failed: WebSocket test failed: timed out during opening handshake">/root/.venv/lib/python3.11/site-packages/websockets/asyncio/client.py:546: in __await_impl__
+    await self.connection.handshake(
+/root/.venv/lib/python3.11/site-packages/websockets/asyncio/client.py:105: in handshake
+    await asyncio.wait(
+/usr/local/lib/python3.11/asyncio/tasks.py:428: in wait
+    return await _wait(fs, timeout, return_when, loop)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.11/asyncio/tasks.py:535: in _wait
+    await waiter
+E   asyncio.exceptions.CancelledError
+
+The above exception was the direct cause of the following exception:
+/root/.venv/lib/python3.11/site-packages/websockets/asyncio/client.py:542: in __await_impl__
+    async with asyncio_timeout(self.open_timeout):
+/usr/local/lib/python3.11/asyncio/timeouts.py:115: in __aexit__
+    raise TimeoutError from exc_val
+E   TimeoutError
+
+The above exception was the direct cause of the following exception:
+backend/tests/test_phase3.py:294: in test_ws_accepts_and_receives_bid_event
+    async with websockets.connect(ws_url, open_timeout=10) as ws:
+/root/.venv/lib/python3.11/site-packages/websockets/asyncio/client.py:590: in __aenter__
+    return await self
+           ^^^^^^^^^^
+/root/.venv/lib/python3.11/site-packages/websockets/asyncio/client.py:581: in __await_impl__
+    raise TimeoutError("timed out during opening handshake") from exc
+E   TimeoutError: timed out during opening handshake
+
+During handling of the above exception, another exception occurred:
+backend/tests/test_phase3.py:315: in test_ws_accepts_and_receives_bid_event
+    pytest.fail(f"WebSocket test failed: {e}")
+E   Failed: WebSocket test failed: timed out during opening handshake</failure></testcase><testcase classname="backend.tests.test_phase3.TestMFA" name="test_setup_returns_dev_code_and_verify" time="0.459" /><testcase classname="backend.tests.test_phase3.TestGoogleAuth" name="test_invalid_session_returns_401" time="0.220" /><testcase classname="backend.tests.test_phase3.TestStripeBilling" name="test_billing_plans" time="0.108" /><testcase classname="backend.tests.test_phase3.TestStripeBilling" name="test_checkout_creates_session_and_record_idempotent_status" time="0.964"><failure message="AssertionError: Internal Server Error&#10;assert 500 == 200&#10; +  where 500 = &lt;Response [500]&gt;.status_code">backend/tests/test_phase3.py:374: in test_checkout_creates_session_and_record_idempotent_status
+    assert r2.status_code == 200, r2.text
+E   AssertionError: Internal Server Error
+E   assert 500 == 200
+E    +  where 500 = &lt;Response [500]&gt;.status_code</failure></testcase><testcase classname="backend.tests.test_phase3.TestAdvancedAnalytics" name="test_savings_targets" time="0.100" /><testcase classname="backend.tests.test_phase3.TestAdvancedAnalytics" name="test_supplier_scorecards" time="0.105" /><testcase classname="backend.tests.test_phase3.TestAdvancedAnalytics" name="test_override_rate" time="0.101" /></testsuite></testsuites>

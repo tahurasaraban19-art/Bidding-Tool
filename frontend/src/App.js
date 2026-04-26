@@ -14,6 +14,13 @@ import SupplierProfile from "@/pages/SupplierProfile";
 import Audit from "@/pages/Audit";
 import Savings from "@/pages/Savings";
 import SavingsReport from "@/pages/SavingsReport";
+import Pricing from "@/pages/Pricing";
+import BillingSuccess from "@/pages/BillingSuccess";
+import AuthCallback from "@/pages/AuthCallback";
+import AdvancedAnalytics from "@/pages/AdvancedAnalytics";
+import AntiGaming from "@/pages/AntiGaming";
+import Webhooks from "@/pages/Webhooks";
+import MfaSetup from "@/pages/MfaSetup";
 
 function Protected({ children, allow }) {
   const { user, loading } = useAuth();
@@ -39,10 +46,15 @@ function getRootRedirect(user, loading) {
 function Routed() {
   const { user, loading } = useAuth();
   const rootTarget = getRootRedirect(user, loading);
+  // Handle Google OAuth callback BEFORE the normal routing
+  if (typeof window !== "undefined" && window.location.hash?.includes("session_id=")) {
+    return <AuthCallback/>;
+  }
   return (
     <Routes>
       <Route path="/login" element={user ? <Navigate to="/dashboard" replace /> : <Login />} />
       <Route path="/register" element={user ? <Navigate to="/dashboard" replace /> : <Register />} />
+      <Route path="/auth/callback" element={<AuthCallback/>} />
       <Route path="/" element={<Navigate to={rootTarget} replace />} />
       <Route path="/dashboard" element={<Protected><Dashboard/></Protected>} />
       <Route path="/events" element={<Protected><Events/></Protected>} />
@@ -51,6 +63,13 @@ function Routed() {
       <Route path="/suppliers" element={<Protected allow={isBuyer}><Suppliers/></Protected>} />
       <Route path="/savings" element={<Protected allow={isBuyer}><Savings/></Protected>} />
       <Route path="/savings/report" element={<ProtectedRaw allow={isBuyer}><SavingsReport/></ProtectedRaw>} />
+      <Route path="/analytics" element={<Protected allow={isBuyer}><AdvancedAnalytics/></Protected>} />
+      <Route path="/anti-gaming" element={<Protected allow={isBuyer}><AntiGaming/></Protected>} />
+      <Route path="/webhooks" element={<Protected allow={isBuyer}><Webhooks/></Protected>} />
+      <Route path="/pricing" element={<Protected allow={isBuyer}><Pricing/></Protected>} />
+      <Route path="/billing/success" element={<ProtectedRaw><BillingSuccess/></ProtectedRaw>} />
+      <Route path="/billing/cancel" element={<Navigate to="/pricing" replace/>} />
+      <Route path="/mfa" element={<Protected><MfaSetup/></Protected>} />
       <Route path="/supplier-profile" element={<Protected allow={isSupplier}><SupplierProfile/></Protected>} />
       <Route path="/audit" element={<Protected allow={(u)=>isBuyer(u)||u.role==="platform_admin"}><Audit/></Protected>} />
       <Route path="*" element={<Navigate to="/dashboard" replace />} />

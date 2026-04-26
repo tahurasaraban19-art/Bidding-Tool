@@ -8,11 +8,19 @@ import logging
 import uuid
 import jwt
 import bcrypt
+import hashlib
+import hmac
+import json as _json
+import secrets
+import asyncio
+import httpx
 from datetime import datetime, timezone, timedelta
-from typing import List, Optional, Literal
+from typing import List, Optional, Literal, Set, Dict
 
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, status
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, status, UploadFile, File, WebSocket, WebSocketDisconnect
 from starlette.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, FileResponse, Response as FastResponse
+from fastapi.staticfiles import StaticFiles
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, EmailStr, ConfigDict
 
@@ -29,7 +37,6 @@ api = APIRouter(prefix="/api")
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("biddingplatform")
-
 # ---------- Helpers ----------
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
@@ -114,6 +121,12 @@ class EventCreateIn(BaseModel):
     extension_enabled: bool = False
     extension_trigger_seconds: int = 60   # bid within last X seconds triggers
     extension_seconds: int = 60           # extends end time by X seconds
+    # Multi-attribute scoring criteria. If criteria_enabled=true, award uses
+    # weighted score across price/lead_time/quality. Weights must sum ~1.0.
+    criteria_enabled: bool = False
+    weight_price: float = 1.0
+    weight_lead_time: float = 0.0
+    weight_quality: float = 0.0
     lots: List[LotIn]
     invited_supplier_company_ids: List[str] = []
 
@@ -137,6 +150,7 @@ class BidIn(BaseModel):
     lot_id: str
     amount: float
     lead_time_days: Optional[int] = None
+    quality_score: Optional[float] = None  # 0-100, used in multi-attribute scoring
 
 class SupplierUpdateIn(BaseModel):
     company_name: Optional[str] = None
@@ -207,6 +221,65 @@ def require_supplier():
         return user
     return dep
 
+# ---------- WebSocket Connection Manager ----------
+class WSManager:
+    def __init__(self):
+        self.rooms: Dict[str, Set[WebSocket]] = {}
+    async def connect(self, room: str, ws: WebSocket):
+        await ws.accept()
+        self.rooms.setdefault(room, set()).add(ws)
+    def disconnect(self, room: str, ws: WebSocket):
+        self.rooms.get(room, set()).discard(ws)
+    async def broadcast(self, room: str, message: dict):
+        dead = []
+        for ws in list(self.rooms.get(room, set())):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.disconnect(room, ws)
+
+ws_manager = WSManager()
+
+# ---------- Outbound Webhooks ----------
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "change-me")
+
+async def _fire_webhooks(tenant_id: str, action: str, payload: dict):
+    subs = await db.webhook_subscriptions.find(
+        {"tenant_id": tenant_id, "active": True}, {"_id": 0}
+    ).to_list(100)
+    if not subs:
+        return
+    body = _json.dumps({"action": action, "payload": payload, "ts": iso(now_utc())}, default=str)
+    sig = hmac.new(WEBHOOK_SECRET.encode(), body.encode(), hashlib.sha256).hexdigest()
+    headers = {"Content-Type": "application/json", "X-BiddingPlatform-Signature": f"sha256={sig}"}
+    async with httpx.AsyncClient(timeout=5.0) as c:
+        for s in subs:
+            if s.get("event_filter") and action not in s["event_filter"]:
+                continue
+            try:
+                await c.post(s["url"], content=body, headers=headers)
+            except Exception as e:
+                logger.warning(f"webhook delivery failed {s['url']}: {e}")
+
+# ---------- Bid Velocity / Anti-gaming ----------
+async def _record_bid_event(*, supplier_id: str, event_id: str, ip: str):
+    await db.bid_events.insert_one({
+        "supplier_company_id": supplier_id,
+        "event_id": event_id,
+        "ip": ip,
+        "ts": now_utc(),
+    })
+
+async def _check_bid_velocity(supplier_id: str, event_id: str) -> None:
+    cutoff = now_utc() - timedelta(seconds=10)
+    count = await db.bid_events.count_documents({
+        "supplier_company_id": supplier_id, "event_id": event_id, "ts": {"$gte": cutoff},
+    })
+    if count >= 8:  # >= 8 bids in last 10s
+        raise HTTPException(429, "Bid velocity limit exceeded — slow down")
+
 async def audit(actor: dict, action: str, entity_type: str, entity_id: str, payload: dict = None):
     # Resolve tenant_id from the entity when possible so cross-actor events
     # (supplier-triggered extension, admin-decided override) remain visible to
@@ -216,18 +289,32 @@ async def audit(actor: dict, action: str, entity_type: str, entity_id: str, payl
         ev = await db.events.find_one({"id": entity_id}, {"_id": 0, "tenant_id": 1})
         if ev and ev.get("tenant_id"):
             tenant_id = ev["tenant_id"]
+    # Tamper-evident: chain SHA-256(prev_hash + canonical_doc) per audit log
+    prev = await db.audit_logs.find({}, {"_id": 0, "hash": 1}).sort("created_at", -1).limit(1).to_list(1)
+    prev_hash = prev[0]["hash"] if prev and prev[0].get("hash") else "0" * 64
+    log_id = str(uuid.uuid4())
+    created_at = iso(now_utc())
+    canonical = _json.dumps({
+        "id": log_id, "tenant_id": tenant_id, "actor_id": actor["id"],
+        "actor_email": actor["email"], "action": action,
+        "entity_type": entity_type, "entity_id": entity_id,
+        "payload": payload or {}, "created_at": created_at, "prev_hash": prev_hash,
+    }, sort_keys=True, default=str)
+    h = hashlib.sha256(canonical.encode()).hexdigest()
     log = {
-        "id": str(uuid.uuid4()),
-        "tenant_id": tenant_id,
-        "actor_id": actor["id"],
-        "actor_email": actor["email"],
-        "action": action,
-        "entity_type": entity_type,
-        "entity_id": entity_id,
-        "payload": payload or {},
-        "created_at": iso(now_utc()),
+        "id": log_id, "tenant_id": tenant_id,
+        "actor_id": actor["id"], "actor_email": actor["email"],
+        "action": action, "entity_type": entity_type, "entity_id": entity_id,
+        "payload": payload or {}, "created_at": created_at,
+        "prev_hash": prev_hash, "hash": h,
     }
     await db.audit_logs.insert_one(log)
+    # Fire outbound webhooks (best-effort, non-blocking)
+    if tenant_id:
+        asyncio.create_task(_fire_webhooks(tenant_id, action, {
+            "action": action, "entity_type": entity_type, "entity_id": entity_id,
+            "payload": payload or {}, "actor_email": actor["email"], "created_at": created_at,
+        }))
 
 def set_auth_cookie(resp: Response, token: str):
     resp.set_cookie(
@@ -368,6 +455,10 @@ async def create_event(body: EventCreateIn, user: dict = Depends(require_buyer()
         "extension_trigger_seconds": body.extension_trigger_seconds,
         "extension_seconds": body.extension_seconds,
         "extensions_count": 0,
+        "criteria_enabled": body.criteria_enabled,
+        "weight_price": body.weight_price,
+        "weight_lead_time": body.weight_lead_time,
+        "weight_quality": body.weight_quality,
         "lots": _build_lots(body.lots),
         "invited_supplier_company_ids": body.invited_supplier_company_ids or [],
         "status": "draft",
@@ -460,6 +551,35 @@ async def launch_event(event_id: str, user: dict = Depends(require_buyer())):
 async def close_event(event_id: str, user: dict = Depends(require_buyer())):
     return await _transition_event(event_id, user, ["live"], "closed", {"closed_at": iso(now_utc())})
 
+def _bid_score(bid: dict, ev: dict, *, ref_price: float, ref_lead: float) -> float:
+    """Composite score (higher=better). Used only when criteria_enabled."""
+    forward = _is_forward(ev)
+    # price component: for reverse, lower price better; for forward, higher better.
+    p = (ref_price - bid["amount"]) / ref_price if ref_price else 0
+    if forward:
+        p = (bid["amount"] - ref_price) / ref_price if ref_price else 0
+    lt = 0.0
+    if ref_lead and bid.get("lead_time_days") is not None:
+        lt = (ref_lead - bid["lead_time_days"]) / ref_lead
+    q = (bid.get("quality_score") or 0) / 100.0
+    return (
+        ev.get("weight_price", 1.0) * p
+        + ev.get("weight_lead_time", 0.0) * lt
+        + ev.get("weight_quality", 0.0) * q
+    )
+
+def _pick_winner(bids: list, ev: dict) -> dict:
+    if not bids:
+        return None
+    if not ev.get("criteria_enabled"):
+        # legacy logic: lowest for reverse, highest for forward
+        forward = _is_forward(ev)
+        return sorted(bids, key=lambda b: (-b["amount"] if forward else b["amount"], b["created_at"]))[0]
+    ref_price = max(b["amount"] for b in bids) or 1
+    leads = [b["lead_time_days"] for b in bids if b.get("lead_time_days") is not None]
+    ref_lead = max(leads) if leads else 0
+    return max(bids, key=lambda b: _bid_score(b, ev, ref_price=ref_price, ref_lead=ref_lead))
+
 @api.post("/events/{event_id}/award")
 async def award_event(event_id: str, user: dict = Depends(get_current_user)):
     if user["role"] not in ("buyer_approver", "buyer_admin", "platform_admin"):
@@ -470,14 +590,13 @@ async def award_event(event_id: str, user: dict = Depends(get_current_user)):
     if ev["status"] != "closed":
         raise HTTPException(400, "Event must be closed before award")
 
-    forward = _is_forward(ev)
-    sort_dir = -1 if forward else 1  # forward: highest first; reverse: lowest first
-    award = {"lots": [], "decided_by": user["id"], "decided_at": iso(now_utc())}
+    award = {"lots": [], "decided_by": user["id"], "decided_at": iso(now_utc()),
+             "criteria_enabled": bool(ev.get("criteria_enabled"))}
     for lot in ev["lots"]:
         bids = await db.bids.find(
             {"event_id": event_id, "lot_id": lot["id"]}, {"_id": 0}
-        ).sort([("amount", sort_dir), ("created_at", 1)]).to_list(500)
-        winner = bids[0] if bids else None
+        ).to_list(500)
+        winner = _pick_winner(bids, ev)
         award["lots"].append({
             "lot_id": lot["id"],
             "lot_name": lot["name"],
@@ -491,6 +610,7 @@ async def award_event(event_id: str, user: dict = Depends(get_current_user)):
         })
     await db.events.update_one({"id": event_id}, {"$set": {"status": "awarded", "awarded_at": iso(now_utc()), "award": award}})
     await audit(user, "event.awarded", "event", event_id, {"lots": len(award["lots"]), "auction_type": ev.get("auction_type")})
+    await ws_manager.broadcast(f"event:{event_id}", {"type": "awarded"})
     return await db.events.find_one({"id": event_id}, {"_id": 0})
 
 # ---------- Override Governance ----------
@@ -652,7 +772,7 @@ async def _maybe_extend_event(ev: dict) -> Optional[str]:
 
 # ---------- Bids ----------
 @api.post("/events/{event_id}/bids")
-async def place_bid(event_id: str, body: BidIn, user: dict = Depends(require_supplier())):
+async def place_bid(event_id: str, body: BidIn, request: Request, user: dict = Depends(require_supplier())):
     ev = await db.events.find_one({"id": event_id}, {"_id": 0})
     if not ev:
         raise HTTPException(404, "Event not found")
@@ -663,6 +783,9 @@ async def place_bid(event_id: str, body: BidIn, user: dict = Depends(require_sup
     if now_utc() > datetime.fromisoformat(ev["ends_at"]):
         raise HTTPException(400, "Event has ended")
 
+    # Anti-gaming: rate-limit bids per supplier per event
+    await _check_bid_velocity(user["supplier_company_id"], event_id)
+
     lot = next((lt for lt in ev["lots"] if lt["id"] == body.lot_id), None)
     if not lot:
         raise HTTPException(400, "Invalid lot")
@@ -672,6 +795,7 @@ async def place_bid(event_id: str, body: BidIn, user: dict = Depends(require_sup
     min_step = _calc_min_step(best_amt, ev["bid_increment_type"], ev["bid_increment_value"])
     _validate_bid_amount(body.amount, best_amt, min_step, forward=forward)
 
+    client_ip = request.client.host if request.client else "unknown"
     bid_id = str(uuid.uuid4())
     bid_doc = {
         "id": bid_id,
@@ -681,9 +805,12 @@ async def place_bid(event_id: str, body: BidIn, user: dict = Depends(require_sup
         "supplier_user_id": user["id"],
         "amount": body.amount,
         "lead_time_days": body.lead_time_days,
+        "quality_score": body.quality_score,
+        "client_ip": client_ip,
         "created_at": iso(now_utc()),
     }
     await db.bids.insert_one(bid_doc)
+    await _record_bid_event(supplier_id=user["supplier_company_id"], event_id=event_id, ip=client_ip)
 
     new_best = await _current_best_amount(event_id, body.lot_id, lot["starting_price"], forward=forward)
     await db.events.update_one(
@@ -693,7 +820,11 @@ async def place_bid(event_id: str, body: BidIn, user: dict = Depends(require_sup
     extended_to = await _maybe_extend_event(ev)
     if extended_to:
         await audit(user, "event.extended", "event", event_id, {"new_ends_at": extended_to})
+        await ws_manager.broadcast(f"event:{event_id}", {"type": "extended", "ends_at": extended_to})
     await audit(user, "bid.place", "bid", bid_id, {"event_id": event_id, "lot_id": body.lot_id, "amount": body.amount})
+    await ws_manager.broadcast(f"event:{event_id}", {
+        "type": "bid", "lot_id": body.lot_id, "amount": body.amount, "supplier_label": f"S-{user['supplier_company_id'][:6].upper()}",
+    })
     return serialize_doc(bid_doc)
 
 def _bid_entry_for_buyer(b: dict, ev_status: str, suppliers_map: dict) -> dict:
@@ -901,7 +1032,6 @@ async def savings_quarterly_csv(quarter: Optional[str] = None, user: dict = Depe
                 f"{sum(r['final_total'] for r in rows):.2f}",
                 f"{sum(r['savings'] for r in rows):.2f}", ""])
 
-    from fastapi.responses import Response as FastResponse
     fname = f"savings-{quarter or 'all'}.csv"
     return FastResponse(
         content=buf.getvalue(),
@@ -925,7 +1055,6 @@ async def audit_csv(user: dict = Depends(get_current_user)):
         w.writerow([d["created_at"], d.get("actor_email", ""), d["action"],
                     d.get("entity_type", ""), d.get("entity_id", ""),
                     _json.dumps(d.get("payload", {}))])
-    from fastapi.responses import Response as FastResponse
     return FastResponse(
         content=buf.getvalue(),
         media_type="text/csv",
@@ -1005,8 +1134,392 @@ async def award_document(event_id: str, print: int = 1, user: dict = Depends(get
     scs = await db.supplier_companies.find({"id": {"$in": sc_ids}}, {"_id": 0}).to_list(500) if sc_ids else []
     sc_map = {s["id"]: s["name"] for s in scs}
     html = _render_award_doc_html(ev, sc_map, with_print_script=bool(print))
-    from fastapi.responses import HTMLResponse
     return HTMLResponse(content=html)
+
+# ---------- Document Upload (Supplier Certs) ----------
+UPLOADS_DIR = Path("/app/uploads")
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+@api.post("/suppliers/me/documents")
+async def upload_supplier_doc(file: UploadFile = File(...), user: dict = Depends(require_supplier())):
+    sc_id = user["supplier_company_id"]
+    if not file.filename:
+        raise HTTPException(400, "Missing filename")
+    safe_name = "".join(c for c in file.filename if c.isalnum() or c in "._- ")[:120] or "upload"
+    doc_id = str(uuid.uuid4())
+    ext = Path(safe_name).suffix
+    stored = f"{doc_id}{ext}"
+    path = UPLOADS_DIR / stored
+    content = await file.read()
+    if len(content) > 8 * 1024 * 1024:
+        raise HTTPException(413, "File too large (max 8MB)")
+    path.write_bytes(content)
+    doc = {
+        "id": doc_id, "supplier_company_id": sc_id,
+        "original_name": safe_name, "stored_name": stored,
+        "size": len(content), "content_type": file.content_type or "application/octet-stream",
+        "uploaded_at": iso(now_utc()), "uploaded_by": user["id"],
+    }
+    await db.supplier_documents.insert_one(doc)
+    return {**{k: v for k, v in doc.items() if k != "_id"}, "url": f"/api/suppliers/documents/{doc_id}"}
+
+@api.get("/suppliers/me/documents")
+async def list_supplier_docs(user: dict = Depends(require_supplier())):
+    docs = await db.supplier_documents.find(
+        {"supplier_company_id": user["supplier_company_id"]}, {"_id": 0},
+    ).sort("uploaded_at", -1).to_list(200)
+    return docs
+
+@api.delete("/suppliers/me/documents/{doc_id}")
+async def delete_supplier_doc(doc_id: str, user: dict = Depends(require_supplier())):
+    doc = await db.supplier_documents.find_one({"id": doc_id})
+    if not doc or doc["supplier_company_id"] != user["supplier_company_id"]:
+        raise HTTPException(404)
+    p = UPLOADS_DIR / doc["stored_name"]
+    if p.exists():
+        p.unlink()
+    await db.supplier_documents.delete_one({"id": doc_id})
+    return {"ok": True}
+
+@api.get("/suppliers/documents/{doc_id}")
+async def fetch_supplier_doc(doc_id: str, user: dict = Depends(get_current_user)):
+    doc = await db.supplier_documents.find_one({"id": doc_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404)
+    # Buyers and admins, plus the owning supplier, may view.
+    if user["role"] in ROLES_SUPPLIER and user.get("supplier_company_id") != doc["supplier_company_id"]:
+        raise HTTPException(403)
+    p = UPLOADS_DIR / doc["stored_name"]
+    if not p.exists():
+        raise HTTPException(404)
+    return FileResponse(str(p), media_type=doc["content_type"], filename=doc["original_name"])
+
+# ---------- Webhook Subscriptions ----------
+class WebhookSubIn(BaseModel):
+    url: str
+    event_filter: Optional[List[str]] = None
+
+@api.get("/webhooks")
+async def list_webhooks(user: dict = Depends(require_buyer())):
+    subs = await db.webhook_subscriptions.find(
+        {"tenant_id": user.get("tenant_id")}, {"_id": 0},
+    ).sort("created_at", -1).to_list(200)
+    return subs
+
+@api.post("/webhooks")
+async def create_webhook(body: WebhookSubIn, user: dict = Depends(require_buyer())):
+    sub = {
+        "id": str(uuid.uuid4()), "tenant_id": user.get("tenant_id"),
+        "url": body.url, "event_filter": body.event_filter,
+        "active": True, "created_at": iso(now_utc()),
+        "created_by": user["id"],
+    }
+    await db.webhook_subscriptions.insert_one(sub)
+    return {k: v for k, v in sub.items() if k != "_id"}
+
+@api.delete("/webhooks/{sub_id}")
+async def delete_webhook(sub_id: str, user: dict = Depends(require_buyer())):
+    res = await db.webhook_subscriptions.delete_one({"id": sub_id, "tenant_id": user.get("tenant_id")})
+    if res.deleted_count == 0:
+        raise HTTPException(404)
+    return {"ok": True}
+
+# ---------- WebSocket Live Bidding ----------
+@app.websocket("/ws/events/{event_id}")
+async def ws_event(websocket: WebSocket, event_id: str):
+    room = f"event:{event_id}"
+    await ws_manager.connect(room, websocket)
+    try:
+        # keep alive — clients only listen
+        while True:
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=30)
+            except asyncio.TimeoutError:
+                await websocket.send_json({"type": "ping"})
+    except WebSocketDisconnect:
+        ws_manager.disconnect(room, websocket)
+
+# ---------- MFA (Email OTP — stubbed delivery) ----------
+class MfaSetupIn(BaseModel):
+    email: EmailStr
+
+class MfaVerifyIn(BaseModel):
+    email: EmailStr
+    code: str
+
+def _send_otp_stub(email: str, code: str) -> None:
+    # Replace with real provider when SendGrid/Resend keys are wired up.
+    logger.info(f"[MFA STUB] OTP for {email}: {code}")
+
+@api.post("/auth/mfa/setup")
+async def mfa_setup(body: MfaSetupIn, user: dict = Depends(get_current_user)):
+    if user["email"].lower() != body.email.lower():
+        raise HTTPException(403, "Email mismatch")
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    await db.mfa_otps.update_one(
+        {"email": body.email.lower()},
+        {"$set": {
+            "email": body.email.lower(), "code": code,
+            "expires_at": iso(now_utc() + timedelta(minutes=5)),
+            "consumed": False, "created_at": iso(now_utc()),
+        }},
+        upsert=True,
+    )
+    _send_otp_stub(body.email, code)
+    # Dev-only convenience: return the code in development so flow is testable.
+    return {"sent": True, "dev_code": code if os.environ.get("ENV", "dev") != "production" else None}
+
+@api.post("/auth/mfa/verify")
+async def mfa_verify(body: MfaVerifyIn, user: dict = Depends(get_current_user)):
+    rec = await db.mfa_otps.find_one({"email": body.email.lower()})
+    if not rec:
+        raise HTTPException(400, "No OTP issued")
+    if rec.get("consumed"):
+        raise HTTPException(400, "OTP already used")
+    if datetime.fromisoformat(rec["expires_at"]) < now_utc():
+        raise HTTPException(400, "OTP expired")
+    if rec["code"] != body.code:
+        raise HTTPException(400, "Invalid OTP")
+    await db.mfa_otps.update_one({"email": body.email.lower()}, {"$set": {"consumed": True}})
+    await db.users.update_one({"id": user["id"]}, {"$set": {"mfa_enabled": True}})
+    await audit(user, "mfa.enabled", "user", user["id"], {})
+    return {"ok": True}
+
+# ---------- Emergent Google Auth ----------
+EMERGENT_AUTH_BASE = "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data"
+
+class GoogleSessionIn(BaseModel):
+    session_id: str
+    role: Optional[Literal["buyer_admin", "supplier_admin"]] = "buyer_admin"
+    company_name: Optional[str] = None
+
+@api.post("/auth/google/session")
+async def google_session(body: GoogleSessionIn, response: Response):
+    """REMINDER: DO NOT HARDCODE THE URL, OR ADD ANY FALLBACKS OR REDIRECT URLS, THIS BREAKS THE AUTH"""
+    async with httpx.AsyncClient(timeout=10.0) as c:
+        r = await c.get(EMERGENT_AUTH_BASE, headers={"X-Session-ID": body.session_id})
+        if r.status_code != 200:
+            raise HTTPException(401, "Invalid session_id")
+        data = r.json()
+    email = data["email"].lower()
+    name = data.get("name") or email.split("@")[0]
+    user = await db.users.find_one({"email": email})
+    if not user:
+        # Provision new user
+        user_id = str(uuid.uuid4())
+        company = body.company_name or f"{name}'s Workspace"
+        user_doc = {
+            "id": user_id, "email": email, "name": name, "role": body.role,
+            "company_name": company, "created_at": iso(now_utc()),
+            "auth_provider": "google", "password_hash": "",
+        }
+        if body.role == "buyer_admin":
+            tid = str(uuid.uuid4())
+            await db.tenants.insert_one({"id": tid, "name": company, "created_at": iso(now_utc())})
+            user_doc["tenant_id"] = tid
+        else:
+            sc_id = str(uuid.uuid4())
+            await db.supplier_companies.insert_one({
+                "id": sc_id, "name": company, "categories": [], "service_areas": [],
+                "status": "pending", "description": "", "created_at": iso(now_utc()),
+            })
+            user_doc["supplier_company_id"] = sc_id
+        await db.users.insert_one(user_doc)
+        user = user_doc
+    token = create_access_token(user["id"], email, user["role"])
+    set_auth_cookie(response, token)
+    return {"user": serialize_doc(user), "access_token": token}
+
+# ---------- Stripe Billing ----------
+STRIPE_API_KEY = os.environ.get("STRIPE_API_KEY", "")
+
+PLANS = {
+    "buyer_pro":         {"name": "Buyer Pro",        "amount": 199.00, "currency": "usd"},
+    "buyer_enterprise":  {"name": "Buyer Enterprise", "amount": 999.00, "currency": "usd"},
+}
+
+class CheckoutIn(BaseModel):
+    plan_id: Literal["buyer_pro", "buyer_enterprise"]
+    origin_url: str
+
+@api.get("/billing/plans")
+async def billing_plans(user: dict = Depends(get_current_user)):
+    return [{"id": k, **v} for k, v in PLANS.items()]
+
+@api.post("/billing/checkout")
+async def billing_checkout(body: CheckoutIn, request: Request, user: dict = Depends(require_buyer())):
+    from emergentintegrations.payments.stripe.checkout import StripeCheckout, CheckoutSessionRequest
+    if body.plan_id not in PLANS:
+        raise HTTPException(400, "Invalid plan")
+    plan = PLANS[body.plan_id]
+    success_url = f"{body.origin_url.rstrip('/')}/billing/success?session_id={{CHECKOUT_SESSION_ID}}"
+    cancel_url = f"{body.origin_url.rstrip('/')}/billing/cancel"
+    host_url = str(request.base_url).rstrip("/")
+    webhook_url = f"{host_url}/api/webhook/stripe"
+    sc = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=webhook_url)
+    req = CheckoutSessionRequest(
+        amount=float(plan["amount"]), currency=plan["currency"],
+        success_url=success_url, cancel_url=cancel_url,
+        metadata={"plan_id": body.plan_id, "tenant_id": user.get("tenant_id") or "", "user_id": user["id"]},
+    )
+    session = await sc.create_checkout_session(req)
+    await db.payment_transactions.insert_one({
+        "id": str(uuid.uuid4()),
+        "session_id": session.session_id,
+        "user_id": user["id"], "tenant_id": user.get("tenant_id"),
+        "plan_id": body.plan_id, "amount": plan["amount"], "currency": plan["currency"],
+        "payment_status": "initiated", "status": "pending",
+        "metadata": req.metadata,
+        "created_at": iso(now_utc()), "updated_at": iso(now_utc()),
+    })
+    return {"url": session.url, "session_id": session.session_id}
+
+@api.get("/billing/checkout/status/{session_id}")
+async def billing_checkout_status(session_id: str, request: Request, user: dict = Depends(get_current_user)):
+    from emergentintegrations.payments.stripe.checkout import StripeCheckout
+    host_url = str(request.base_url).rstrip("/")
+    sc = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=f"{host_url}/api/webhook/stripe")
+    st = await sc.get_checkout_status(session_id)
+    # Idempotent update
+    rec = await db.payment_transactions.find_one({"session_id": session_id})
+    already_paid = rec and rec.get("payment_status") == "paid"
+    update = {"payment_status": st.payment_status, "status": st.status, "updated_at": iso(now_utc())}
+    await db.payment_transactions.update_one({"session_id": session_id}, {"$set": update})
+    if st.payment_status == "paid" and not already_paid and rec:
+        tenant_id = rec.get("tenant_id")
+        if tenant_id:
+            await db.tenants.update_one(
+                {"id": tenant_id},
+                {"$set": {"subscription_status": "active", "plan_id": rec.get("plan_id"),
+                          "subscription_updated_at": iso(now_utc())}},
+            )
+    return {"payment_status": st.payment_status, "status": st.status,
+            "amount_total": st.amount_total, "currency": st.currency}
+
+@api.post("/webhook/stripe")
+async def stripe_webhook(request: Request):
+    from emergentintegrations.payments.stripe.checkout import StripeCheckout
+    body = await request.body()
+    host_url = str(request.base_url).rstrip("/")
+    sc = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=f"{host_url}/api/webhook/stripe")
+    try:
+        evt = await sc.handle_webhook(body, request.headers.get("Stripe-Signature"))
+    except Exception as e:
+        logger.error(f"stripe webhook error: {e}")
+        raise HTTPException(400, "Bad webhook")
+    if evt.session_id:
+        await db.payment_transactions.update_one(
+            {"session_id": evt.session_id},
+            {"$set": {"payment_status": evt.payment_status, "updated_at": iso(now_utc()),
+                      "last_event": evt.event_type}},
+        )
+    return {"ok": True}
+
+# ---------- Anti-gaming (admin) ----------
+@api.get("/anti-gaming/summary")
+async def anti_gaming_summary(user: dict = Depends(require_buyer())):
+    # Simple collusion analytics: suppliers sharing the same client IP across recent bids.
+    cutoff = now_utc() - timedelta(days=30)
+    pipe = [
+        {"$match": {"ts": {"$gte": cutoff}}},
+        {"$group": {"_id": {"ip": "$ip", "supplier": "$supplier_company_id"},
+                    "events": {"$addToSet": "$event_id"}, "count": {"$sum": 1}}},
+        {"$group": {"_id": "$_id.ip",
+                    "suppliers": {"$addToSet": "$_id.supplier"},
+                    "total_bids": {"$sum": "$count"}}},
+        {"$match": {"_id": {"$ne": None}}},
+        {"$project": {"_id": 0, "ip": "$_id", "suppliers": 1, "total_bids": 1,
+                       "supplier_count": {"$size": "$suppliers"}}},
+        {"$sort": {"supplier_count": -1, "total_bids": -1}},
+        {"$limit": 50},
+    ]
+    rows = await db.bid_events.aggregate(pipe).to_list(50)
+    suspicious = [r for r in rows if r["supplier_count"] > 1]
+    velocity = await db.bid_events.aggregate([
+        {"$match": {"ts": {"$gte": cutoff}}},
+        {"$group": {"_id": "$supplier_company_id", "bids": {"$sum": 1}}},
+        {"$sort": {"bids": -1}}, {"$limit": 10},
+        {"$project": {"_id": 0, "supplier_company_id": "$_id", "bids": 1}},
+    ]).to_list(10)
+    return {"shared_ip_clusters": suspicious, "top_bidders_30d": velocity}
+
+# ---------- Advanced Analytics ----------
+@api.get("/analytics/savings-targets")
+async def savings_targets(user: dict = Depends(require_buyer())):
+    """Per-quarter target tracker: target=10% of baseline (configurable later)."""
+    s = await savings_summary(user)  # reuse
+    out = []
+    for q in s["by_quarter"]:
+        target = round(q["baseline"] * 0.10, 2)
+        achieved_pct = (q["savings"] / target * 100.0) if target else 0
+        status_color = "green" if achieved_pct >= 100 else ("amber" if achieved_pct >= 75 else "red")
+        out.append({**q, "target": target, "achieved_pct": round(achieved_pct, 1), "status": status_color})
+    return {"quarters": out}
+
+@api.get("/analytics/supplier-scorecards")
+async def supplier_scorecards(user: dict = Depends(require_buyer())):
+    """Per-supplier: invitations, bids placed, wins, win-rate, avg savings %."""
+    q = {"status": "awarded"}
+    if user["role"] != "platform_admin":
+        q["tenant_id"] = user.get("tenant_id")
+    events = await db.events.find(q, {"_id": 0}).to_list(2000)
+    sc_stats: dict = {}
+    for ev in events:
+        for sid in ev.get("invited_supplier_company_ids", []):
+            d = sc_stats.setdefault(sid, {"invitations": 0, "wins": 0, "amount_won": 0.0})
+            d["invitations"] += 1
+        for la in (ev.get("award") or {}).get("lots", []):
+            sid = la.get("winner_supplier_company_id")
+            if sid:
+                d = sc_stats.setdefault(sid, {"invitations": 0, "wins": 0, "amount_won": 0.0})
+                d["wins"] += 1
+                d["amount_won"] += la.get("winning_amount") or 0
+    if not sc_stats:
+        return {"scorecards": []}
+    scs = await db.supplier_companies.find(
+        {"id": {"$in": list(sc_stats.keys())}}, {"_id": 0},
+    ).to_list(1000)
+    out = []
+    for sc in scs:
+        d = sc_stats.get(sc["id"], {})
+        invs = d.get("invitations", 0)
+        wins = d.get("wins", 0)
+        out.append({
+            "supplier_id": sc["id"], "name": sc["name"], "categories": sc.get("categories", []),
+            "invitations": invs, "wins": wins,
+            "win_rate_pct": round(wins / invs * 100.0, 1) if invs else 0,
+            "amount_won": round(d.get("amount_won", 0.0), 2),
+        })
+    out.sort(key=lambda x: (-x["wins"], -x["amount_won"]))
+    return {"scorecards": out}
+
+@api.get("/analytics/override-rate")
+async def override_rate(user: dict = Depends(require_buyer())):
+    q = {"status": "awarded"}
+    if user["role"] != "platform_admin":
+        q["tenant_id"] = user.get("tenant_id")
+    events = await db.events.find(q, {"_id": 0}).to_list(2000)
+    total_lots = 0
+    overridden = 0
+    proposed = 0
+    rejected = 0
+    for ev in events:
+        for la in (ev.get("award") or {}).get("lots", []):
+            total_lots += 1
+            ov = la.get("override")
+            if ov:
+                proposed += 1
+                if ov.get("decision") == "approved":
+                    overridden += 1
+                elif ov.get("decision") == "rejected":
+                    rejected += 1
+    return {
+        "total_awarded_lots": total_lots,
+        "proposed": proposed,
+        "approved_overrides": overridden,
+        "rejected_overrides": rejected,
+        "override_rate_pct": round(overridden / total_lots * 100.0, 1) if total_lots else 0,
+    }
 
 # ---------- Audit ----------
 @api.get("/audit-logs")
@@ -1057,6 +1570,12 @@ async def ensure_indexes():
     await db.bids.create_index([("event_id", 1), ("lot_id", 1), ("amount", 1)])
     await db.supplier_companies.create_index("name")
     await db.audit_logs.create_index("created_at")
+    await db.bid_events.create_index([("ts", -1)])
+    await db.bid_events.create_index([("supplier_company_id", 1), ("event_id", 1), ("ts", -1)])
+    await db.webhook_subscriptions.create_index("tenant_id")
+    await db.payment_transactions.create_index("session_id", unique=True)
+    await db.mfa_otps.create_index("email")
+    await db.supplier_documents.create_index("supplier_company_id")
 
 async def _seed_admin():
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@biddingplatform.com")

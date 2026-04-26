@@ -5,6 +5,13 @@ import { logger } from "@/lib/logger";
 export const REFRESH_INTERVAL_MS = 2500;
 export const BID_PULSE_MS = 1500;
 
+function wsUrl(eventId) {
+  const backend = process.env.REACT_APP_BACKEND_URL || "";
+  const proto = backend.startsWith("https") ? "wss" : "ws";
+  const host = backend.replace(/^https?:\/\//, "");
+  return `${proto}://${host}/ws/events/${eventId}`;
+}
+
 export default function useEventData(id) {
   const [ev, setEv] = useState(null);
   const [bids, setBids] = useState(null);
@@ -37,9 +44,24 @@ export default function useEventData(id) {
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
     if (!ev || ev.status !== "live") return undefined;
+    // WebSocket primary, polling as fallback
+    let socket;
+    try {
+      socket = new WebSocket(wsUrl(id));
+      socket.onmessage = (evt) => {
+        try {
+          const m = JSON.parse(evt.data);
+          if (m.type === "bid" || m.type === "extended" || m.type === "awarded") load();
+        } catch (e) { logger.warn("[ws] bad msg", e); }
+      };
+      socket.onerror = (e) => logger.warn("[ws] error", e);
+    } catch (e) { logger.warn("[ws] setup failed", e); }
     const t = setInterval(load, REFRESH_INTERVAL_MS);
-    return () => clearInterval(t);
-  }, [ev, load]);
+    return () => {
+      clearInterval(t);
+      if (socket) try { socket.close(); } catch {}
+    };
+  }, [ev, id, load]);
 
   const transition = useCallback(async (action) => {
     setBusy(true); setErr("");

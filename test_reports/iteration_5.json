@@ -1,0 +1,57 @@
+{
+  "summary": "Phase 3 backend + frontend smoke testing. 73/75 backend tests PASS (all 58 Phase 1+2 regression + 15/17 Phase 3). Two CRITICAL issues: (1) WebSocket /ws/events/{id} not reachable through public ingress — frontend realtime won't work in production; (2) GET /api/billing/checkout/status/{session_id} returns 500 because emergentintegrations CheckoutError isn't caught. Frontend smoke test confirms all new pages render (Pricing 2 plans, AdvancedAnalytics 3 sections, AntiGaming, Webhooks, MFA) and Google Sign-in button is on Login.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "WebSocket /ws/events/{event_id}",
+        "issue": "Public ingress does NOT route /ws/* to backend port 8001. curl handshake to https://<public>/ws/events/X returns 200 from the frontend (no Upgrade), while http://localhost:8001/ws/events/X returns 101 Switching Protocols correctly. Frontend useEventData.js connects to wss://<host>/ws/events/<id> and will time out. Fix: mount the WebSocket route under '/api/ws/events/{event_id}' so the existing /api ingress rule forwards it (cleanest), OR add an ingress rule for /ws/*. Recommended: change @app.websocket('/ws/events/{event_id}') to @app.websocket('/api/ws/events/{event_id}') AND update frontend useEventData.js wsUrl to '/api/ws/events/${eventId}'.",
+        "priority": "CRITICAL"
+      },
+      {
+        "endpoint": "GET /api/billing/checkout/status/{session_id}",
+        "issue": "Returns 500 InternalServerError when emergentintegrations StripeCheckout.get_checkout_status raises CheckoutError (e.g., session not found in real Stripe — happens with sk_test_emergent because the proxy issues session IDs that don't exist on Stripe's actual API). Backend traceback: emergentintegrations.payments.stripe.checkout.CheckoutError: Failed to retrieve session status: No such checkout.session: cs_test_... Wrap the sc.get_checkout_status() call in try/except and return a graceful 200 with payment_status='unknown' or 502/404 — not a 500. Idempotency could not be verified for this reason.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": [
+      {"endpoint": "audit() helper", "issue": "412 audit logs in DB; 371 lack hash/prev_hash (pre-Phase 3 docs). Chain-validation tests filter to logs with hash field. Optional: backfill or document the cutover."},
+      {"endpoint": "POST /api/auth/google/session", "issue": "EventUpdateIn schema does NOT expose criteria_enabled/weight_* — multi-attribute weights can only be set at create time, not updated. Confirm intentional."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [
+      {"flow": "Live bidding WS realtime", "issue": "Same root cause as backend WS issue — wss connection from useEventData.js will fail; UI silently falls back to polling. Will be fixed once WS path is moved under /api.", "affected_selectors": ["/ws/events/*"]}
+    ],
+    "design_issues": [
+      {"screen": "Sidebar header", "issues": ["Still labeled 'V3 — PHASE 2'; should read 'V3 — PHASE 3' to reflect current release."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_phase3.py",
+    "/app/test_reports/pytest/all_phase3_results.xml"
+  ],
+  "action_items": [
+    "CRITICAL: Mount WebSocket under @app.websocket('/api/ws/events/{event_id}') and update frontend useEventData.js wsUrl to '/api/ws/events/${eventId}' so the public ingress proxies it. Alternatively add k8s ingress rule for /ws/*.",
+    "HIGH: Wrap StripeCheckout.get_checkout_status() in try/except in billing_checkout_status; return graceful response instead of 500. Same applies to handle_webhook in /webhook/stripe (already does try/except, but verify).",
+    "MINOR: Update sidebar label from 'V3 — PHASE 2' to 'V3 — PHASE 3' in Layout.jsx."
+  ],
+  "critical_code_review_comments": [
+    "server.py is now 1668 lines — please split into routers (auth, events, bids, billing, analytics, webhooks, audit) for maintainability.",
+    "billing_checkout_status has no error handling around third-party StripeCheckout call — this is the root cause of the 500.",
+    "WSManager.broadcast catches dead sockets correctly, but ws_event handler should also handle WebSocketException broadly.",
+    "_check_bid_velocity threshold is 8 in 10s but spec says 9th bid should 429. Current behavior: 9th bid in 10s triggers (count>=8 measured BEFORE inserting current). Effective behavior matches spec. Document the off-by-one.",
+    "audit() correctly resolves tenant_id from event entity — the Phase 4 buyer-visibility fix is APPLIED and working (test_phase2 cross-tenant tests now pass).",
+    "Multi-attribute scoring formula uses ref_price = max(amount). For reverse auctions, that means lowest-bid supplier always gets highest price-component — verified working as intended."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_phase3.py (new, 17 tests covering all Phase 3 features)"
+  ],
+  "success_rate": {"backend": "97.3% (73/75)", "frontend": "100% smoke (all pages render, all nav links present)"},
+  "test_credentials": "admin@biddingplatform.com/Admin@123, buyer@acme.com/Buyer@123, supplier@globex.com/Supplier@123, supplier@initech.com/Supplier@123",
+  "seed_data_creation": "test_phase3.py creates TEST_-prefixed events and one TEST_doc.txt supplier document (auto-cleaned). Awarded events accumulate across runs.",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Run: REACT_APP_BACKEND_URL=$(grep ^REACT_APP_BACKEND_URL /app/frontend/.env | cut -d= -f2) pytest /app/backend/tests/ -v --asyncio-mode=auto. The 2 remaining failures are test_phase3::TestWebSocket (ingress doesn't route /ws/*) and test_phase3::TestStripeBilling::test_checkout_creates_session_and_record_idempotent_status (500 from unhandled CheckoutError). Both have clear fixes documented in action_items. After WS path move, also update frontend useEventData.js. Phase 1+2 regression remains green at 58/58.",
+  "rca of the issue": "Issue 1 (WebSocket): The Kubernetes ingress only forwards /api/* to backend port 8001; everything else goes to frontend port 3000. /ws/events/{id} is therefore served by the React dev server, which returns the SPA HTML (HTTP 200) instead of upgrading to WebSocket. Internal handshake to localhost:8001/ws/events/X returns 101 correctly, confirming backend code is fine. Reproduction: curl -H 'Upgrade: websocket' -H 'Connection: Upgrade' https://<public>/ws/events/X returns 200; localhost:8001 returns 101. Fix: prefix the route with /api so ingress forwards it. Issue 2 (Stripe status): The emergent-stripe proxy issues a session_id that doesn't exist on the real Stripe API the SDK polls. The SDK raises stripe._error.InvalidRequestError, wrapped as CheckoutError, which propagates as a 500 because billing_checkout_status() has no try/except. Fix: catch CheckoutError and return a graceful response."
+}
