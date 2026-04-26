@@ -107,7 +107,7 @@ export default function Login() {
             <div><div className="text-3xl font-bold">7y+</div><div className="text-[11px] uppercase tracking-widest text-slate-400">Audit retention</div></div>
           </div>
         </div>
-        <div className="text-[11px] text-slate-500">© BiddingPlatform · Phase 1 · Reverse Auction MVP</div>
+        <div className="text-[11px] text-slate-500">© BiddingPlatform · Phase 2 · Reverse + Forward + Savings</div>
       </div>
     </div>
   );

@@ -25,11 +25,15 @@ const newLot = () => ({
 const empty = {
   title: "",
   description: "",
+  auction_type: "reverse",
   currency: "USD",
   bid_increment_type: "fixed",
   bid_increment_value: 10,
   tie_breaker: "earliest",
   duration_minutes: 60,
+  extension_enabled: false,
+  extension_trigger_seconds: 60,
+  extension_seconds: 60,
   lots: [newLot()],
   invited_supplier_company_ids: [],
 };
@@ -118,6 +122,21 @@ export default function EventNew() {
               <textarea data-testid="event-description" value={form.description} onChange={(e)=>set("description",e.target.value)} rows={4}
                 className="mt-1 w-full border border-slate-300 px-3 py-2.5 text-sm focus:border-blue-700 focus:outline-none"/>
             </div>
+            <div>
+              <div className="text-xs uppercase tracking-wider text-slate-600 font-semibold mb-2">Auction type</div>
+              <div className="grid grid-cols-2 gap-3">
+                <button type="button" data-testid="type-reverse" onClick={()=>set("auction_type","reverse")}
+                  className={`border p-4 text-left ${form.auction_type==="reverse"?"border-blue-700 bg-blue-50":"border-slate-300 hover:bg-slate-50"}`}>
+                  <div className="font-semibold text-sm">Reverse · Procurement</div>
+                  <div className="text-xs text-slate-600 mt-1">Lowest qualifying bid wins. Drives supplier prices down.</div>
+                </button>
+                <button type="button" data-testid="type-forward" onClick={()=>set("auction_type","forward")}
+                  className={`border p-4 text-left ${form.auction_type==="forward"?"border-blue-700 bg-blue-50":"border-slate-300 hover:bg-slate-50"}`}>
+                  <div className="font-semibold text-sm">Forward · Sales</div>
+                  <div className="text-xs text-slate-600 mt-1">Highest bid wins. Drives buyer prices up.</div>
+                </button>
+              </div>
+            </div>
             <div className="grid grid-cols-2 gap-4">
               <Field label="Currency" testId="event-currency" value={form.currency} onChange={(e)=>set("currency",e.target.value)} />
               <Field label="Duration (minutes)" testId="event-duration" type="number" min={5} value={form.duration_minutes} onChange={(e)=>set("duration_minutes",e.target.value)} />
@@ -172,6 +191,20 @@ export default function EventNew() {
                 <option value="lead_time">Shorter lead time wins</option>
                 <option value="none">No tie-breaker</option>
               </select>
+            </div>
+            <div className="border-t border-slate-200 pt-4 mt-4">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" data-testid="rule-antisnipe" checked={form.extension_enabled}
+                  onChange={(e)=>set("extension_enabled", e.target.checked)} className="accent-blue-700"/>
+                <span className="text-xs uppercase tracking-wider text-slate-600 font-semibold">Anti-snipe extension</span>
+              </label>
+              <div className="text-xs text-slate-500 mt-1">Auto-extend the event when a bid arrives near closing time.</div>
+              {form.extension_enabled && (
+                <div className="grid grid-cols-2 gap-3 mt-3">
+                  <Field label="Trigger window (seconds)" testId="rule-trigger-secs" type="number" min={5} value={form.extension_trigger_seconds} onChange={(e)=>set("extension_trigger_seconds", parseInt(e.target.value)||60)} />
+                  <Field label="Extend by (seconds)" testId="rule-extend-secs" type="number" min={5} value={form.extension_seconds} onChange={(e)=>set("extension_seconds", parseInt(e.target.value)||60)} />
+                </div>
+              )}
             </div>
           </div>
         )}

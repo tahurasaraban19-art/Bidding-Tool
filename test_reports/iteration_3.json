@@ -1,0 +1,45 @@
+{
+  "summary": "Phase 2 backend + frontend testing complete. 54/54 backend tests PASS (39 phase-1 regression + 15 new phase-2). Frontend smoke verified for Savings dashboard (KPIs, BarChart, by_type, events table, quarter filter, Export CSV, CFO report), CFO Savings Report print page, Audit Export CSV, and EventNew wizard reverse/forward selectors. New endpoints all functional: /savings/summary, /savings/quarterly-report.csv, /audit-logs.csv, /events/{id}/award-document.html, /events/{id}/override/propose, /events/{id}/override/decide. Forward auctions (highest wins) + anti-snipe extension + override propose/decide with SoD all working. Found ONE real bug: cross-tenant audit visibility (see action_items).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/audit-logs", "issue": "Buyer's tenant-scoped audit-log view misses entries created by actors with a different (or null) tenant_id — e.g. supplier-triggered 'event.extended' (supplier has supplier_company_id, not tenant_id) and admin-decided 'override.approved'/'override.rejected'/'event.awarded' (platform_admin has no tenant_id). audit() persists actor.tenant_id; for cross-actor entity events it should derive tenant_id from the entity (event.tenant_id). Same applies to /api/audit-logs.csv. Verified: admin can see all entries (tenant filter bypassed)."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Savings dashboard", "issues": ["Recharts emits 'width(-1) and height(-1)' warnings on initial render (likely ResponsiveContainer parent has 0 height before layout). Cosmetic only — chart renders correctly after layout settles."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_phase2.py",
+    "/app/backend/tests/test_bidding_platform.py",
+    "/app/backend/tests/test_cookie_auth.py",
+    "/app/test_reports/pytest/all_results.xml",
+    "/app/test_reports/pytest/phase2_results.xml"
+  ],
+  "action_items": [
+    "Fix cross-tenant audit visibility: in audit() helper, when entity_type='event' and entity_id is provided, prefer event.tenant_id over actor.tenant_id so override.approved/event.extended/event.awarded triggered by admin or supplier still appear in the buyer's tenant-scoped audit log + CSV export. This affects the 'override.approved/rejected' and 'event.extended' entries being invisible to the owning buyer, defeating the audit-trail purpose for the CFO/compliance use case."
+  ],
+  "critical_code_review_comments": [
+    "audit() inherits actor.tenant_id rather than entity tenant — leaks cross-tenant events out of the buyer's view (see action_items). Strong governance/compliance concern.",
+    "_compute_event_savings does sum(savings_pct)/N for avg_savings_pct — this is mathematically a simple-mean of percentages, not a value-weighted savings rate. CFO-grade reporting should use total_savings/total_baseline*100 to avoid distortion by tiny events.",
+    "Savings summary mixes forward 'uplift' and reverse 'savings' into the same total_savings without separating sign — a forward auction with $4k uplift and a reverse auction with $20k savings both add positively. Fine if intended, but document or split the headline KPI.",
+    "Award document HTML auto-fires window.print() via inline <script> on every load; consider a query-param toggle (?print=0) for embedding/preview without printing.",
+    "audit_csv and savings_quarterly_csv use .to_list(2000)/.to_list(5000) hard caps — for large tenants these will silently truncate exports.",
+    "OverrideProposeIn.reason validates only min_length=10 server-side; consider trimming whitespace before validation (currently '          ' (10 spaces) passes Pydantic).",
+    "server.py is now ~1100 lines — overdue to split into routers (auth, events, bids, suppliers, savings, audit). Carried over from iter 1+2."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_phase2.py"
+  ],
+  "success_rate": {"backend": "100% (54/54 incl. 15 new phase-2)", "frontend": "100% smoke (Savings, CFO report, Audit CSV button, EventNew wizard)"},
+  "test_credentials": "admin@biddingplatform.com/Admin@123, buyer@acme.com/Buyer@123, supplier@globex.com/Supplier@123, supplier@initech.com/Supplier@123",
+  "seed_data_creation": "test_phase2.py creates multiple TEST_-prefixed events per run (forward, reverse, anti-snipe, override flows) — idempotent (UUID titles) but accumulates awarded events in DB; savings totals will grow each run. Acceptable for analytics-style tests.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Run with: REACT_APP_BACKEND_URL=$(grep ^REACT_APP_BACKEND_URL /app/frontend/.env | cut -d= -f2) pytest /app/backend/tests/ -v. All 54 tests pass. Anti-snipe test sets ends_at via API (30s in future) and asserts extensions_count==1 + audit 'event.extended' visible to ADMIN (buyer view excluded due to tenant bug). Override flow asserts SoD (proposer cannot self-decide), variance math, and audit-log presence (admin view).",
+  "rca of the issue": "Cross-tenant audit visibility bug RCA: audit(actor, ...) writes log doc with tenant_id = actor.tenant_id. When supplier (no tenant_id, has supplier_company_id) places an extending bid, the 'event.extended' audit log gets tenant_id=None. When platform_admin (no tenant_id) decides override or awards event, those audit entries also get tenant_id=None. The buyer's GET /api/audit-logs query filters {tenant_id: buyer_tenant_id}, so these critical compliance events are invisible to the buying tenant. Reproduction: trigger any event.extended (supplier bid in last X seconds) or override.approved (admin decision) — query buyer audit-logs.csv → entries missing. Mitigation: in audit(), when entity_type=='event' resolve tenant_id from db.events.find_one(entity_id).tenant_id; fallback to actor.tenant_id otherwise."
+}

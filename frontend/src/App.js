@@ -12,6 +12,8 @@ import EventDetail from "@/pages/EventDetail";
 import Suppliers from "@/pages/Suppliers";
 import SupplierProfile from "@/pages/SupplierProfile";
 import Audit from "@/pages/Audit";
+import Savings from "@/pages/Savings";
+import SavingsReport from "@/pages/SavingsReport";
 
 function Protected({ children, allow }) {
   const { user, loading } = useAuth();
@@ -19,6 +21,14 @@ function Protected({ children, allow }) {
   if (!user) return <Navigate to="/login" replace />;
   if (allow && !allow(user)) return <Navigate to="/dashboard" replace />;
   return <Layout>{children}</Layout>;
+}
+
+function ProtectedRaw({ children, allow }) {
+  const { user, loading } = useAuth();
+  if (loading) return <div className="min-h-screen flex items-center justify-center text-slate-500 text-sm">Loading…</div>;
+  if (!user) return <Navigate to="/login" replace />;
+  if (allow && !allow(user)) return <Navigate to="/dashboard" replace />;
+  return children;
 }
 
 function getRootRedirect(user, loading) {
@@ -39,6 +49,8 @@ function Routed() {
       <Route path="/events/new" element={<Protected allow={isBuyer}><EventNew/></Protected>} />
       <Route path="/events/:id" element={<Protected><EventDetail/></Protected>} />
       <Route path="/suppliers" element={<Protected allow={isBuyer}><Suppliers/></Protected>} />
+      <Route path="/savings" element={<Protected allow={isBuyer}><Savings/></Protected>} />
+      <Route path="/savings/report" element={<ProtectedRaw allow={isBuyer}><SavingsReport/></ProtectedRaw>} />
       <Route path="/supplier-profile" element={<Protected allow={isSupplier}><SupplierProfile/></Protected>} />
       <Route path="/audit" element={<Protected allow={(u)=>isBuyer(u)||u.role==="platform_admin"}><Audit/></Protected>} />
       <Route path="*" element={<Navigate to="/dashboard" replace />} />

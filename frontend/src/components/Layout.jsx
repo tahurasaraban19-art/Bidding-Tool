@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth, isBuyer, isSupplier, isAdmin } from "@/contexts/AuthContext";
 import {
   Gavel, LayoutDashboard, ListChecks, Users, FileText,
-  LogOut, Building2, ShieldCheck, Plus,
+  LogOut, Building2, ShieldCheck, Plus, TrendingDown,
 } from "lucide-react";
 
 function NavItem({ to, icon: Icon, label, testId }) {
@@ -43,7 +43,7 @@ export default function Layout({ children }) {
           </div>
           <div>
             <div className="font-display font-bold text-[15px] tracking-tight">BiddingPlatform</div>
-            <div className="text-[10px] uppercase tracking-widest text-slate-500">v3 — Phase 1</div>
+            <div className="text-[10px] uppercase tracking-widest text-slate-500">v3 — Phase 2</div>
           </div>
         </div>
 
@@ -52,6 +52,7 @@ export default function Layout({ children }) {
           <NavItem to="/dashboard" icon={LayoutDashboard} label="Dashboard" testId="nav-dashboard" />
           <NavItem to="/events" icon={ListChecks} label="Events" testId="nav-events" />
           {buyer && <NavItem to="/events/new" icon={Plus} label="New Event" testId="nav-new-event" />}
+          {buyer && <NavItem to="/savings" icon={TrendingDown} label="Savings" testId="nav-savings" />}
           {buyer && <NavItem to="/suppliers" icon={Users} label="Suppliers" testId="nav-suppliers" />}
           {supplier && <NavItem to="/supplier-profile" icon={Building2} label="Company Profile" testId="nav-supplier-profile" />}
           {(buyer || isAdmin(user)) && (

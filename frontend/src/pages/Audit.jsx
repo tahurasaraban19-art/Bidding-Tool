@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { api } from "@/lib/api";
-import { Search } from "lucide-react";
+import { api, API } from "@/lib/api";
+import { Search, FileSpreadsheet } from "lucide-react";
 
 export default function Audit() {
   const [logs, setLogs] = useState([]);
@@ -25,8 +25,16 @@ export default function Audit() {
 
   return (
     <div className="p-8 max-w-7xl" data-testid="audit-page">
-      <div className="text-[11px] uppercase tracking-widest text-slate-500 font-semibold">Compliance</div>
-      <h1 className="font-display text-3xl font-bold tracking-tight mb-6">Audit log</h1>
+      <div className="flex items-end justify-between mb-6">
+        <div>
+          <div className="text-[11px] uppercase tracking-widest text-slate-500 font-semibold">Compliance</div>
+          <h1 className="font-display text-3xl font-bold tracking-tight">Audit log</h1>
+        </div>
+        <button data-testid="audit-export" onClick={()=>window.open(`${API}/audit-logs.csv`, "_blank")}
+          className="border border-slate-300 px-4 py-2 text-sm flex items-center gap-2 hover:bg-slate-50">
+          <FileSpreadsheet size={14}/> Export CSV
+        </button>
+      </div>
 
       <div className="border border-slate-200">
         <div className="flex items-center px-3 py-2 border-b border-slate-200 text-slate-500">
