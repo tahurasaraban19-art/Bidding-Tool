@@ -1,0 +1,121 @@
+{
+  "theme": "Light",
+  "archetype": "4 (Swiss & High-Contrast)",
+  "emotional_tone": "Authority, clarity, trust, and function-first. A serious enterprise procurement tool where high-value decisions are made.",
+  "colors": {
+    "background": {
+      "default": "#FFFFFF",
+      "muted": "#F8FAFC",
+      "table_header": "#F1F5F9",
+      "zebra_stripe": "#F8FAFC"
+    },
+    "text": {
+      "primary": "#0A0A0A",
+      "secondary": "#475569",
+      "muted": "#94A3B8"
+    },
+    "primary": {
+      "DEFAULT": "#1D4ED8",
+      "hover": "#1E40AF",
+      "foreground": "#FFFFFF"
+    },
+    "alerts": {
+      "destructive": "#E11D48",
+      "destructive_hover": "#BE123C",
+      "warning": "#F59E0B",
+      "success": "#16A34A"
+    },
+    "border": {
+      "DEFAULT": "#E2E8F0",
+      "active": "#1D4ED8"
+    }
+  },
+  "typography": {
+    "headings": {
+      "font_family": "Chivo, sans-serif",
+      "description": "Used for authoritative, clear page titles and widget headers."
+    },
+    "body": {
+      "font_family": "IBM Plex Sans, sans-serif",
+      "description": "High legibility for dense enterprise data and tables."
+    },
+    "mono": {
+      "font_family": "JetBrains Mono, monospace",
+      "description": "Crucial for live bidding numbers, audit logs, and countdown timers to ensure vertical alignment of digits."
+    },
+    "sizing": {
+      "h1": "text-3xl sm:text-4xl tracking-tight font-bold",
+      "h2": "text-xl sm:text-2xl tracking-tight font-semibold",
+      "h3": "text-lg font-semibold",
+      "body": "text-sm",
+      "mono_stats": "text-2xl sm:text-3xl font-mono tracking-tighter"
+    }
+  },
+  "layout_and_spacing": {
+    "grid_strategy": "Control Room Grid (Mode B)",
+    "container_padding": "p-6 sm:p-8",
+    "widget_spacing": "gap-4 sm:gap-6",
+    "surface_style": "Grid Borders: Flat backgrounds, 1px sharp borders (border-slate-200). Avoid soft drop shadows. Use border-collapse for connected elements."
+  },
+  "components": {
+    "tables": {
+      "style": "Sticky headers, text-sm, zebra striping (bg-slate-50 on even rows), right-aligned numeric columns. Use JetBrains Mono for financial figures.",
+      "libraries_recommended": ["@tanstack/react-table", "lucide-react"]
+    },
+    "buttons": {
+      "style": "Crisp edges (rounded-none or rounded-sm max). High contrast text on hover.",
+      "primary": "bg-blue-700 text-white hover:bg-blue-800 transition-colors",
+      "outline": "border border-slate-300 bg-white text-slate-900 hover:bg-slate-50"
+    },
+    "cards": {
+      "style": "Go cardless where possible, using section dividers or sharp 1px borders (border-slate-200) with rounded-sm. No heavy box-shadows."
+    },
+    "live_bidding_panel": {
+      "style": "High-tension area. Use JetBrains Mono. Flash background (bg-green-100 or bg-red-100) briefly when numbers update. Large countdown timer in mono font."
+    }
+  },
+  "motion_and_interactions": {
+    "hover_states": "Must explicitly define hover text and background colors (e.g., hover:bg-slate-100 hover:text-slate-900).",
+    "live_updates": "Micro-pulse animation on data cells when new bids arrive.",
+    "accessibility": "Respect prefers-reduced-motion. High contrast focus rings (focus:ring-2 focus:ring-blue-600 focus:ring-offset-2)."
+  },
+  "icons": {
+    "library": "lucide-react",
+    "usage": "Use stroke-width 1.5 or 2 for clarity. Keep sizes around 16px to 20px for dense dashboards."
+  },
+  "media": {
+    "image_urls": {
+      "avatars": [
+        {
+          "url": "https://images.unsplash.com/photo-1762522926157-bcc04bf0b10a?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NTY2ODh8MHwxfHNlYXJjaHwyfHxwcm9mZXNzaW9uYWwlMjBoZWFkc2hvdCUyMHBvcnRyYWl0fGVufDB8fHx8MTc3NzEwODc2MHww&ixlib=rb-4.1.0&q=85",
+          "description": "Buyer/Supplier Profile Avatar"
+        },
+        {
+          "url": "https://images.unsplash.com/photo-1769636929388-99eff95d3bf1?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NTY2ODh8MHwxfHNlYXJjaHwzfHxwcm9mZXNzaW9uYWwlMjBoZWFkc2hvdCUyMHBvcnRyYWl0fGVufDB8fHx8MTc3NzEwODc2MHww&ixlib=rb-4.1.0&q=85",
+          "description": "Secondary Profile Avatar"
+        }
+      ],
+      "company_logos": [
+        {
+          "url": "https://images.unsplash.com/photo-1770012977129-19f856a1f935?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NTYxOTB8MHwxfHNlYXJjaHwyfHxtaW5pbWFsaXN0JTIwdGVjaCUyMGNvbXBhbnklMjBsb2dvfGVufDB8fHx8MTc3NzE4NTIzM3ww&ixlib=rb-4.1.0&q=85",
+          "description": "Tenant / Supplier Company Logo"
+        },
+        {
+          "url": "https://images.unsplash.com/photo-1770210217380-d78a69acdc77?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NTYxOTB8MHwxfHNlYXJjaHwxfHxtaW5pbWFsaXN0JTIwdGVjaCUyMGNvbXBhbnklMjBsb2dvfGVufDB8fHx8MTc3NzE4NTIzM3ww&ixlib=rb-4.1.0&q=85",
+          "description": "Partner / Buyer Company Logo"
+        }
+      ]
+    }
+  },
+  "testing": {
+    "rules": "All interactive and key informational elements MUST include a data-testid attribute formatted as kebab-case and role-based (e.g., data-testid='submit-bid-button', data-testid='active-bids-table')."
+  },
+  "instructions_to_main_agent": [
+    "Strictly follow the color palette. Avoid default Tailwind blues or purples; use the specified Cobalt/Royal Blue and Slate Grays.",
+    "Do NOT use placeholder images. Rely exclusively on the provided media URLs.",
+    "Use Shadcn UI components but heavily customize them to remove the 'Vercel look' (remove heavy box-shadows, use sharper borders).",
+    "For the live bidding screen, implement an engaging layout with monospace fonts for bids, ensuring digits align vertically.",
+    "Ensure the layout relies on HTML/Tailwind direct grid manipulation for custom asymmetric panels, not just basic nested flexboxes.",
+    "Inject the test IDs everywhere as dictated."
+  ]
+}
