@@ -22,6 +22,7 @@ import AntiGaming from "@/pages/AntiGaming";
 import Webhooks from "@/pages/Webhooks";
 import MfaSetup from "@/pages/MfaSetup";
 import BreakGlass from "@/pages/BreakGlass";
+import Help from "@/pages/Help";
 
 function Protected({ children, allow }) {
   const { user, loading } = useAuth();
@@ -72,6 +73,7 @@ function Routed() {
       <Route path="/billing/cancel" element={<Navigate to="/pricing" replace/>} />
       <Route path="/mfa" element={<Protected><MfaSetup/></Protected>} />
       <Route path="/break-glass" element={<Protected allow={(u)=>u.role==="platform_admin"}><BreakGlass/></Protected>} />
+      <Route path="/help" element={<Protected><Help/></Protected>} />
       <Route path="/supplier-profile" element={<Protected allow={isSupplier}><SupplierProfile/></Protected>} />
       <Route path="/audit" element={<Protected allow={(u)=>isBuyer(u)||u.role==="platform_admin"}><Audit/></Protected>} />
       <Route path="*" element={<Navigate to="/dashboard" replace />} />

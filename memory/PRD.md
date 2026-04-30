@@ -38,9 +38,7 @@ Forward auctions, override governance (propose/decide), anti-snipe dynamic exten
 MFA email OTP, Stripe billing checkout, **outbound webhooks (HMAC-signed)**, real-time WebSocket bidding, anti-gaming velocity & shared-IP signals, supplier document upload, tamper-evident audit chain (sha256), Google OAuth, advanced analytics (savings-targets, supplier-scorecards, override-rate).
 
 ### Phase 4 — Production Hardening & Vision Completion (✅ DONE — 2026-04-30)
-Items shipped this session against the original product vision:
-
-**A. Production-grade infrastructure**
+Items shipped this session against the original product vision:**A. Production-grade infrastructure**
 1. **Real MFA email delivery** via `EmailService` abstraction.
    - Providers: `console` (default, dev-safe) and `resend` (HTTP API).
    - Switching is purely env-driven (`EMAIL_PROVIDER`, `RESEND_API_KEY`, `EMAIL_FROM`).
@@ -65,6 +63,15 @@ Items shipped this session against the original product vision:
 **C. Tests**
 - `tests/test_phase4.py` adds 8 cases covering email service, webhook reliability + observability + retry, storage abstraction round-trip, break-glass authz/validation, collusion endpoint shape.
 - **Total 82 passing / 1 skipped** (skip is timing-dependent dispatcher backoff window).
+
+**D. In-app User Manual & Help Center (added 2026-04-30)**
+- New `/help` route (`pages/Help.jsx`) accessible to all authenticated users.
+- 6 tabs: All / For buyers / For suppliers / For platform admin / FAQ / Glossary.
+- Smart default tab — auto-scoped to the user's role on first visit.
+- Live keyword search across sections, FAQs, and glossary.
+- 16 step-by-step guides covering: getting started, event creation, lifecycle (submit/approve/launch), award + override governance, savings dashboard, advanced analytics, supplier qualification, anti-gaming/collusion, webhooks, billing, audit log, MFA, supplier onboarding, supplier bidding, supplier documents, break-glass, email log, security model.
+- 8 FAQs and 10-term glossary covering key procurement concepts.
+- "Help & Manual" link added to sidebar under a new "Support" section.
 
 ## What's Implemented (cumulative)
 | Phase | Date | Tests |
