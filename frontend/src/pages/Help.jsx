@@ -302,34 +302,42 @@ const SECTIONS = [
 /* -------------------------------------------------------------------- FAQ */
 const FAQS = [
   {
+    id: "faq-self-approve",
     q: "I created an event but I cannot approve it myself — why?",
     a: "Segregation of duties. The platform enforces that the *creator* and *approver* must be different humans. Ask another buyer in your tenant (with the buyer_admin or buyer_approver role) to approve it.",
   },
   {
+    id: "faq-429",
     q: "My bid was rejected with HTTP 429 — what does that mean?",
     a: "Rate limited. The anti-gaming engine flagged ≥8 bids in 10 seconds from your supplier account. Wait a few seconds and try again.",
   },
   {
+    id: "faq-savings-formula",
     q: "How is the savings % calculated?",
     a: "Value-weighted: (sum of savings across all lots) / (sum of baseline across all lots) × 100. This means a single big-ticket event dominates the headline number — exactly how a CFO would compute it.",
   },
   {
+    id: "faq-masked-ids",
     q: "Why do I see masked supplier IDs like S-9F2A3B?",
     a: "Buyers see suppliers as masked labels during live bidding to remove bias and prevent collusion. Identities reveal on award.",
   },
   {
+    id: "faq-mfa-not-arrived",
     q: "MFA email never arrived — what now?",
     a: "If the platform is configured with `EMAIL_PROVIDER=console` (default) emails are not actually sent — the code is logged server-side. Set `EMAIL_PROVIDER=resend` and provide a `RESEND_API_KEY` to enable delivery.",
   },
   {
+    id: "faq-verify-signature",
     q: "How do I verify a webhook signature on my side?",
     a: "Take the raw request body, compute HMAC-SHA256 with your `WEBHOOK_SECRET`, hex-encode it, prefix with `sha256=`, and compare constant-time to the value in `X-BiddingPlatform-Signature`.",
   },
   {
+    id: "faq-webhook-down",
     q: "What happens if my webhook endpoint is down?",
     a: "The platform retries with exponential backoff: 30s → 2m → 10m → 1h → 6h. After 6 attempts the row is dead-lettered and stays in the database for forensic inspection. You can manually retry from the Webhooks page.",
   },
   {
+    id: "faq-export-audit",
     q: "Can I download my audit log?",
     a: "Yes — open Audit Log → Export CSV. Every line includes `prev_hash` and `hash` so external auditors can verify the chain.",
   },
@@ -373,11 +381,12 @@ function Markdownish({ text }) {
   const parts = text.split(/(\*\*[^*]+\*\*)/g);
   return (
     <span>
-      {parts.map((p, i) =>
-        p.startsWith("**") && p.endsWith("**")
-          ? <b key={i}>{p.slice(2, -2)}</b>
-          : <React.Fragment key={i}>{p}</React.Fragment>
-      )}
+      {parts.map((p, i) => {
+        const stableKey = `${i}-${p.slice(0, 12)}`;
+        return p.startsWith("**") && p.endsWith("**")
+          ? <b key={stableKey}>{p.slice(2, -2)}</b>
+          : <React.Fragment key={stableKey}>{p}</React.Fragment>;
+      })}
     </span>
   );
 }
@@ -410,7 +419,7 @@ function SectionCard({ section, defaultOpen }) {
           {section.steps && (
             <ol className="space-y-3 mt-4">
               {section.steps.map((s, i) => (
-                <li key={i} className="flex gap-3 text-sm">
+                <li key={`${section.id}-step-${i}`} className="flex gap-3 text-sm">
                   <span className="shrink-0 w-6 h-6 bg-blue-700 text-white text-xs font-bold flex items-center justify-center rounded-full">{i + 1}</span>
                   <span className="leading-relaxed text-slate-700"><Markdownish text={s}/></span>
                 </li>
@@ -419,8 +428,8 @@ function SectionCard({ section, defaultOpen }) {
           )}
           {section.body && (
             <div className="space-y-4 mt-4">
-              {section.body.map((b, i) => (
-                <div key={i}>
+              {section.body.map((b) => (
+                <div key={`${section.id}-body-${b.h}`}>
                   <div className="font-semibold text-sm text-slate-900">{b.h}</div>
                   <div className="text-sm text-slate-700 mt-0.5 leading-relaxed">{b.p}</div>
                 </div>
@@ -430,7 +439,7 @@ function SectionCard({ section, defaultOpen }) {
           {section.tips && section.tips.length > 0 && (
             <div className="mt-5 border-l-4 border-amber-400 bg-amber-50 px-4 py-3 space-y-2">
               {section.tips.map((t, i) => (
-                <div key={i} className="text-xs text-amber-900 flex gap-2">
+                <div key={`${section.id}-tip-${i}`} className="text-xs text-amber-900 flex gap-2">
                   <AlertTriangle size={12} className="mt-0.5 shrink-0"/> {t}
                 </div>
               ))}
@@ -589,8 +598,8 @@ export default function Help() {
               No FAQs match "{q}".
             </div>
           )}
-          {filteredFaqs.map((f, i) => (
-            <details key={i} className="border border-slate-200 bg-white p-5 group" data-testid={`help-faq-${i}`}>
+          {filteredFaqs.map((f) => (
+            <details key={f.id} className="border border-slate-200 bg-white p-5 group" data-testid={`help-faq-${f.id}`}>
               <summary className="cursor-pointer font-semibold text-sm flex items-center gap-2">
                 <HelpCircle size={14} className="text-blue-700"/> {f.q}
               </summary>

@@ -1463,7 +1463,7 @@ async def billing_checkout_status(session_id: str, request: Request, user: dict 
         st = await sc.get_checkout_status(session_id)
     except Exception as e:
         logger.warning(f"[billing] get_checkout_status failed for {session_id}: {e}")
-        # Graceful: return last-known state instead of 500
+        # Graceful: return last-known state instead of 500.
         if rec:
             return {"payment_status": rec.get("payment_status", "unknown"),
                     "status": rec.get("status", "unknown"),
@@ -1471,6 +1471,8 @@ async def billing_checkout_status(session_id: str, request: Request, user: dict 
                     "currency": rec.get("currency"),
                     "error": "upstream_unavailable"}
         return {"payment_status": "unknown", "status": "unknown", "error": "upstream_unavailable"}
+
+    # `st` is only reached when the upstream call succeeded.
     already_paid = rec and rec.get("payment_status") == "paid"
     update = {"payment_status": st.payment_status, "status": st.status, "updated_at": iso(now_utc())}
     await db.payment_transactions.update_one({"session_id": session_id}, {"$set": update})
@@ -1674,37 +1676,23 @@ async def list_email_log(user: dict = Depends(get_current_user)):
     return rows
 
 # ---------- Anti-Gaming: Collusion Analytics (Enterprise Dashboard) ----------
-@api.get("/anti-gaming/collusion")
-async def anti_gaming_collusion(
-    days: int = 30,
-    user: dict = Depends(require_buyer()),
-):
+async def _tenant_event_ids(user: dict) -> Optional[List[str]]:
+    """Return the list of event ids owned by the user's tenant.
+
+    Platform admins are unrestricted (returns ``None``).
     """
-    Collusion-style analytics surfaced for enterprise buyers.
+    if user["role"] == "platform_admin":
+        return None
+    evs = await db.events.find(
+        {"tenant_id": user.get("tenant_id")},
+        {"_id": 0, "id": 1},
+    ).to_list(5000)
+    return [e["id"] for e in evs]
 
-    Signals computed from ``bid_events`` (timing/IP signal) and ``bids``:
-      * shared_ip — distinct suppliers placing bids from the same IP
-      * burst_velocity — supplier_companies bursting bids in <2s windows
-      * tight_spreads — winning vs second-best price within 0.5%
-      * suspicious_score (0-100) per supplier
-    """
-    cutoff = now_utc() - timedelta(days=max(1, min(days, 90)))
 
-    # Tenant scoping: restrict to events owned by buyer's tenant where applicable.
-    tenant_event_ids: Optional[List[str]] = None
-    if user["role"] != "platform_admin":
-        evs = await db.events.find(
-            {"tenant_id": user.get("tenant_id")},
-            {"_id": 0, "id": 1},
-        ).to_list(5000)
-        tenant_event_ids = [e["id"] for e in evs]
-
-    bid_match: dict = {"ts": {"$gte": cutoff}}
-    if tenant_event_ids is not None:
-        bid_match["event_id"] = {"$in": tenant_event_ids}
-
-    # Shared IP clusters
-    shared_ip = await db.bid_events.aggregate([
+async def _collusion_shared_ip(bid_match: dict) -> list:
+    """Distinct suppliers placing bids from the same IP within the window."""
+    return await db.bid_events.aggregate([
         {"$match": bid_match},
         {"$group": {"_id": {"ip": "$ip", "supplier": "$supplier_company_id"},
                     "events": {"$addToSet": "$event_id"}, "bids": {"$sum": 1}}},
@@ -1720,8 +1708,10 @@ async def anti_gaming_collusion(
         {"$limit": 25},
     ]).to_list(25)
 
-    # Burst velocity (>= 5 bids by same supplier inside 5 sec on same event)
-    burst = await db.bid_events.aggregate([
+
+async def _collusion_burst_velocity(bid_match: dict) -> list:
+    """≥5 bids by the same supplier inside a 5-second window on the same event."""
+    return await db.bid_events.aggregate([
         {"$match": bid_match},
         {"$group": {
             "_id": {
@@ -1742,59 +1732,108 @@ async def anti_gaming_collusion(
         {"$limit": 25},
     ]).to_list(25)
 
-    # Tight spreads (winning vs second within 0.5%) per awarded event
+
+async def _collusion_tight_spreads(user: dict, *, threshold_pct: float = 0.5) -> list:
+    """Awarded lots whose winner-vs-runner-up gap is within ``threshold_pct``."""
     awarded_q = {"status": "awarded"}
     if user["role"] != "platform_admin":
         awarded_q["tenant_id"] = user.get("tenant_id")
     awarded = await db.events.find(awarded_q, {
         "_id": 0, "id": 1, "title": 1, "award": 1, "auction_type": 1,
     }).sort("created_at", -1).to_list(200)
-
-    tight = []
+    out: list = []
     for ev in awarded:
         for la in (ev.get("award") or {}).get("lots", []):
             top = la.get("winning_amount") or 0
             second = la.get("second_best_amount") or 0
-            if top > 0 and second > 0:
-                gap_pct = abs(top - second) / max(top, second) * 100.0
-                if gap_pct <= 0.5:
-                    tight.append({
-                        "event_id": ev["id"],
-                        "title": ev.get("title"),
-                        "lot_id": la.get("lot_id"),
-                        "winner": la.get("winner_supplier_company_id"),
-                        "winning_amount": top,
-                        "second_best_amount": second,
-                        "gap_pct": round(gap_pct, 3),
-                    })
+            if top <= 0 or second <= 0:
+                continue
+            gap_pct = abs(top - second) / max(top, second) * 100.0
+            if gap_pct > threshold_pct:
+                continue
+            out.append({
+                "event_id": ev["id"],
+                "title": ev.get("title"),
+                "lot_id": la.get("lot_id"),
+                "winner": la.get("winner_supplier_company_id"),
+                "winning_amount": top,
+                "second_best_amount": second,
+                "gap_pct": round(gap_pct, 3),
+            })
+    return out
 
-    # Per-supplier suspicious score: simple weighted heuristic, 0-100, capped.
-    sup_scores: dict = {}
+
+def _collusion_aggregate_scores(shared_ip: list, burst: list, tight: list) -> dict:
+    """Combine per-signal hits into a single 0-100 supplier score."""
+    scores: dict = {}
     for row in shared_ip:
         for sid in row["suppliers"]:
-            sup_scores[sid] = sup_scores.get(sid, 0) + 25
+            scores[sid] = scores.get(sid, 0) + 25
     for row in burst:
         sid = row["supplier_company_id"]
-        sup_scores[sid] = sup_scores.get(sid, 0) + min(40, row["burst_windows"] * 8)
+        scores[sid] = scores.get(sid, 0) + min(40, row["burst_windows"] * 8)
     for row in tight:
-        sid = row["winner"]
+        sid = row.get("winner")
         if sid:
-            sup_scores[sid] = sup_scores.get(sid, 0) + 20
+            scores[sid] = scores.get(sid, 0) + 20
+    return scores
 
-    score_rows = []
-    if sup_scores:
-        scs = await db.supplier_companies.find(
-            {"id": {"$in": list(sup_scores.keys())}}, {"_id": 0, "id": 1, "name": 1},
-        ).to_list(500)
-        name_map = {s["id"]: s["name"] for s in scs}
-        for sid, score in sup_scores.items():
-            score_rows.append({
-                "supplier_company_id": sid,
-                "name": name_map.get(sid, "Unknown"),
-                "score": min(100, score),
-                "level": "high" if score >= 60 else ("medium" if score >= 30 else "low"),
-            })
-        score_rows.sort(key=lambda r: -r["score"])
+
+def _score_level(score: int) -> str:
+    if score >= 60:
+        return "high"
+    if score >= 30:
+        return "medium"
+    return "low"
+
+
+async def _collusion_score_rows(scores: dict) -> list:
+    """Hydrate supplier names + level labels and sort high-to-low."""
+    if not scores:
+        return []
+    scs = await db.supplier_companies.find(
+        {"id": {"$in": list(scores.keys())}}, {"_id": 0, "id": 1, "name": 1},
+    ).to_list(500)
+    name_map = {s["id"]: s["name"] for s in scs}
+    rows = [
+        {
+            "supplier_company_id": sid,
+            "name": name_map.get(sid, "Unknown"),
+            "score": min(100, score),
+            "level": _score_level(score),
+        }
+        for sid, score in scores.items()
+    ]
+    rows.sort(key=lambda r: -r["score"])
+    return rows
+
+
+@api.get("/anti-gaming/collusion")
+async def anti_gaming_collusion(
+    days: int = 30,
+    user: dict = Depends(require_buyer()),
+):
+    """
+    Collusion-style analytics surfaced for enterprise buyers.
+
+    Signals computed from ``bid_events`` (timing/IP signal) and ``bids``:
+      * shared_ip — distinct suppliers placing bids from the same IP
+      * burst_velocity — supplier_companies bursting bids in <2s windows
+      * tight_spreads — winning vs second-best price within 0.5%
+      * suspicious_score (0-100) per supplier
+    """
+    cutoff = now_utc() - timedelta(days=max(1, min(days, 90)))
+    tenant_event_ids = await _tenant_event_ids(user)
+
+    bid_match: dict = {"ts": {"$gte": cutoff}}
+    if tenant_event_ids is not None:
+        bid_match["event_id"] = {"$in": tenant_event_ids}
+
+    shared_ip = await _collusion_shared_ip(bid_match)
+    burst = await _collusion_burst_velocity(bid_match)
+    tight = await _collusion_tight_spreads(user)
+    scores = _collusion_aggregate_scores(shared_ip, burst, tight)
+    score_rows = await _collusion_score_rows(scores)
 
     return {
         "window_days": days,
