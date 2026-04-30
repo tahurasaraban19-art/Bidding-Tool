@@ -5,6 +5,7 @@ import {
   Gavel, LayoutDashboard, ListChecks, Users, FileText,
   LogOut, Building2, ShieldCheck, Plus, TrendingDown,
   BarChart3, ShieldAlert, Webhook, CreditCard, KeyRound,
+  ShieldOff,
 } from "lucide-react";
 
 function NavItem({ to, icon: Icon, label, testId }) {
@@ -64,6 +65,9 @@ export default function Layout({ children }) {
             <NavItem to="/audit" icon={FileText} label="Audit Log" testId="nav-audit" />
           )}
           <NavItem to="/mfa" icon={KeyRound} label="MFA" testId="nav-mfa" />
+          {isAdmin(user) && (
+            <NavItem to="/break-glass" icon={ShieldOff} label="Break-glass" testId="nav-break-glass" />
+          )}
         </nav>
 
         <div className="border-t border-slate-200 p-4">

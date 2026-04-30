@@ -24,6 +24,11 @@ from fastapi.staticfiles import StaticFiles
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, EmailStr, ConfigDict
 
+# Service layer
+from services.email_service import EmailService, render_otp_email
+from services.storage_service import StorageService
+from services.webhook_dispatcher import WebhookDispatcher
+
 # ---------- Setup ----------
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
@@ -242,26 +247,24 @@ class WSManager:
 
 ws_manager = WSManager()
 
+# ---------- Service layer (email / storage / webhooks) ----------
+email_service = EmailService(db)
+storage_service = StorageService()
+webhook_dispatcher = WebhookDispatcher(
+    db=db,
+    secret=os.environ.get("WEBHOOK_SECRET", "change-me"),
+    poll_interval=float(os.environ.get("WEBHOOK_POLL_INTERVAL", "10")),
+)
+
 # ---------- Outbound Webhooks ----------
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "change-me")
 
 async def _fire_webhooks(tenant_id: str, action: str, payload: dict):
-    subs = await db.webhook_subscriptions.find(
-        {"tenant_id": tenant_id, "active": True}, {"_id": 0}
-    ).to_list(100)
-    if not subs:
-        return
-    body = _json.dumps({"action": action, "payload": payload, "ts": iso(now_utc())}, default=str)
-    sig = hmac.new(WEBHOOK_SECRET.encode(), body.encode(), hashlib.sha256).hexdigest()
-    headers = {"Content-Type": "application/json", "X-BiddingPlatform-Signature": f"sha256={sig}"}
-    async with httpx.AsyncClient(timeout=5.0) as c:
-        for s in subs:
-            if s.get("event_filter") and action not in s["event_filter"]:
-                continue
-            try:
-                await c.post(s["url"], content=body, headers=headers)
-            except Exception as e:
-                logger.warning(f"webhook delivery failed {s['url']}: {e}")
+    """Durable enqueue — actual HTTP delivery is handled by WebhookDispatcher."""
+    try:
+        await webhook_dispatcher.enqueue(tenant_id=tenant_id, action=action, payload=payload)
+    except Exception as e:
+        logger.warning(f"webhook enqueue failed action={action}: {e}")
 
 # ---------- Bid Velocity / Anti-gaming ----------
 async def _record_bid_event(*, supplier_id: str, event_id: str, ip: str):
@@ -1143,28 +1146,56 @@ async def award_document(event_id: str, print: int = 1, user: dict = Depends(get
 UPLOADS_DIR = Path("/app/uploads")
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
+MAX_DOC_BYTES = 8 * 1024 * 1024
+ALLOWED_DOC_MIME_PREFIXES = ("image/", "application/pdf", "application/msword",
+                             "application/vnd.openxmlformats-officedocument",
+                             "text/plain")
+
+def _is_allowed_doc(content_type: str) -> bool:
+    return any(content_type.startswith(p) for p in ALLOWED_DOC_MIME_PREFIXES) if content_type else False
+
 @api.post("/suppliers/me/documents")
 async def upload_supplier_doc(file: UploadFile = File(...), user: dict = Depends(require_supplier())):
     sc_id = user["supplier_company_id"]
     if not file.filename:
         raise HTTPException(400, "Missing filename")
     safe_name = "".join(c for c in file.filename if c.isalnum() or c in "._- ")[:120] or "upload"
-    doc_id = str(uuid.uuid4())
-    ext = Path(safe_name).suffix
-    stored = f"{doc_id}{ext}"
-    path = UPLOADS_DIR / stored
     content = await file.read()
-    if len(content) > 8 * 1024 * 1024:
+    if len(content) > MAX_DOC_BYTES:
         raise HTTPException(413, "File too large (max 8MB)")
-    path.write_bytes(content)
+    content_type = file.content_type or "application/octet-stream"
+    if content_type and not _is_allowed_doc(content_type):
+        # Soft block: only reject obvious dangerous types (executables / scripts)
+        if content_type.startswith(("application/x-msdownload", "application/x-sh",
+                                    "application/x-executable", "application/x-msi")):
+            raise HTTPException(415, "File type not allowed")
+
+    stored = await storage_service.put(
+        content=content,
+        original_name=safe_name,
+        content_type=content_type,
+        prefix=f"supplier-docs/{sc_id}",
+    )
+    doc_id = str(uuid.uuid4())
     doc = {
-        "id": doc_id, "supplier_company_id": sc_id,
-        "original_name": safe_name, "stored_name": stored,
-        "size": len(content), "content_type": file.content_type or "application/octet-stream",
-        "uploaded_at": iso(now_utc()), "uploaded_by": user["id"],
+        "id": doc_id,
+        "supplier_company_id": sc_id,
+        "original_name": safe_name,
+        "storage_key": stored.storage_key,
+        "storage_provider": stored.provider,
+        # Back-compat: legacy code reads ``stored_name`` for local files.
+        "stored_name": stored.storage_key if stored.provider == "local" else None,
+        "size": stored.size,
+        "content_type": stored.content_type,
+        "virus_scan_status": "pending",   # placeholder for ClamAV / VirusTotal hookup
+        "virus_scan_result": None,
+        "uploaded_at": iso(now_utc()),
+        "uploaded_by": user["id"],
     }
     await db.supplier_documents.insert_one(doc)
-    return {**{k: v for k, v in doc.items() if k != "_id"}, "url": f"/api/suppliers/documents/{doc_id}"}
+    out = {k: v for k, v in doc.items() if k != "_id"}
+    out["url"] = f"/api/suppliers/documents/{doc_id}"
+    return out
 
 @api.get("/suppliers/me/documents")
 async def list_supplier_docs(user: dict = Depends(require_supplier())):
@@ -1178,9 +1209,20 @@ async def delete_supplier_doc(doc_id: str, user: dict = Depends(require_supplier
     doc = await db.supplier_documents.find_one({"id": doc_id})
     if not doc or doc["supplier_company_id"] != user["supplier_company_id"]:
         raise HTTPException(404)
-    p = UPLOADS_DIR / doc["stored_name"]
-    if p.exists():
-        p.unlink()
+    storage_key = doc.get("storage_key") or doc.get("stored_name")
+    provider = doc.get("storage_provider") or "local"
+    if storage_key:
+        if provider == "local":
+            # Legacy rows used UPLOADS_DIR/<filename>. New rows use prefixed keys.
+            legacy = UPLOADS_DIR / storage_key
+            if legacy.exists():
+                try:
+                    legacy.unlink()
+                except Exception:
+                    logger.exception("legacy doc unlink failed")
+            await storage_service.delete(storage_key)
+        else:
+            await storage_service.delete(storage_key)
     await db.supplier_documents.delete_one({"id": doc_id})
     return {"ok": True}
 
@@ -1192,8 +1234,25 @@ async def fetch_supplier_doc(doc_id: str, user: dict = Depends(get_current_user)
     # Buyers and admins, plus the owning supplier, may view.
     if user["role"] in ROLES_SUPPLIER and user.get("supplier_company_id") != doc["supplier_company_id"]:
         raise HTTPException(403)
-    p = UPLOADS_DIR / doc["stored_name"]
-    if not p.exists():
+
+    storage_key = doc.get("storage_key") or doc.get("stored_name")
+    provider = doc.get("storage_provider") or "local"
+    if not storage_key:
+        raise HTTPException(404)
+
+    # S3: redirect to a short-lived signed URL.
+    if provider == "s3":
+        url = storage_service.signed_url(storage_key, filename=doc.get("original_name"))
+        if not url:
+            raise HTTPException(500, "Could not generate download URL")
+        return FastResponse(status_code=307, headers={"Location": url})
+
+    # Local: legacy rows stored bare filename, newer rows use prefixed keys.
+    legacy = UPLOADS_DIR / storage_key
+    if legacy.exists():
+        return FileResponse(str(legacy), media_type=doc["content_type"], filename=doc["original_name"])
+    p = storage_service.open_path(storage_key)
+    if not p:
         raise HTTPException(404)
     return FileResponse(str(p), media_type=doc["content_type"], filename=doc["original_name"])
 
@@ -1253,7 +1312,7 @@ class MfaVerifyIn(BaseModel):
     code: str
 
 def _send_otp_stub(email: str, code: str) -> None:
-    # Replace with real provider when SendGrid/Resend keys are wired up.
+    """Deprecated — kept for backward compatibility, real send goes through EmailService."""
     logger.info(f"[MFA STUB] OTP for {email}: {code}")
 
 @api.post("/auth/mfa/setup")
@@ -1270,9 +1329,24 @@ async def mfa_setup(body: MfaSetupIn, user: dict = Depends(get_current_user)):
         }},
         upsert=True,
     )
-    _send_otp_stub(body.email, code)
+    # Real send via EmailService (provider switches via EMAIL_PROVIDER env).
+    subject, html, text = render_otp_email(code, ttl_minutes=5)
+    result = await email_service.send(
+        to=body.email,
+        subject=subject,
+        html=html,
+        text=text,
+        category="mfa",
+        meta={"user_id": user["id"]},
+    )
+    if not result.ok:
+        logger.warning("mfa email send failed via %s: %s", result.provider, result.error)
     # Dev-only convenience: return the code in development so flow is testable.
-    return {"sent": True, "dev_code": code if os.environ.get("ENV", "dev") != "production" else None}
+    return {
+        "sent": True,
+        "provider": result.provider,
+        "dev_code": code if os.environ.get("ENV", "dev") != "production" else None,
+    }
 
 @api.post("/auth/mfa/verify")
 async def mfa_verify(body: MfaVerifyIn, user: dict = Depends(get_current_user)):
@@ -1549,6 +1623,273 @@ async def list_audit(user: dict = Depends(get_current_user)):
     docs = await db.audit_logs.find(q, {"_id": 0}).sort("created_at", -1).limit(500).to_list(500)
     return docs
 
+# ---------- Webhook Deliveries (Reliability Observability) ----------
+@api.get("/webhooks/deliveries")
+async def list_webhook_deliveries(
+    status_filter: Optional[str] = None,
+    user: dict = Depends(require_buyer()),
+):
+    q = {"tenant_id": user.get("tenant_id")} if user["role"] != "platform_admin" else {}
+    if status_filter:
+        q["status"] = status_filter
+    rows = await db.webhook_deliveries.find(
+        q,
+        {"_id": 0, "body": 0},   # body can be large — exclude from listing
+    ).sort("created_at", -1).limit(200).to_list(200)
+    return rows
+
+@api.get("/webhooks/stats")
+async def webhook_stats(user: dict = Depends(require_buyer())):
+    tenant = user.get("tenant_id") if user["role"] != "platform_admin" else None
+    return await webhook_dispatcher.stats(tenant_id=tenant)
+
+@api.post("/webhooks/deliveries/{delivery_id}/retry")
+async def retry_webhook_delivery(delivery_id: str, user: dict = Depends(require_buyer())):
+    q = {"id": delivery_id}
+    if user["role"] != "platform_admin":
+        q["tenant_id"] = user.get("tenant_id")
+    row = await db.webhook_deliveries.find_one(q, {"_id": 0})
+    if not row:
+        raise HTTPException(404)
+    if row["status"] not in ("failed", "dead"):
+        # Allow retry for dead/failed only — pending is already queued.
+        raise HTTPException(400, f"Cannot retry status={row['status']}")
+    await db.webhook_deliveries.update_one(
+        {"id": delivery_id},
+        {"$set": {
+            "status": "pending",
+            "next_attempt_at": iso(now_utc()),
+            "updated_at": iso(now_utc()),
+        }},
+    )
+    await audit(user, "webhook.retry", "webhook_delivery", delivery_id, {"action": row["action"]})
+    return {"ok": True}
+
+# ---------- Email Log (Audit / Observability) ----------
+@api.get("/admin/email-log")
+async def list_email_log(user: dict = Depends(get_current_user)):
+    if user["role"] != "platform_admin":
+        raise HTTPException(403, "Platform admin only")
+    rows = await db.email_log.find({}, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
+    return rows
+
+# ---------- Anti-Gaming: Collusion Analytics (Enterprise Dashboard) ----------
+@api.get("/anti-gaming/collusion")
+async def anti_gaming_collusion(
+    days: int = 30,
+    user: dict = Depends(require_buyer()),
+):
+    """
+    Collusion-style analytics surfaced for enterprise buyers.
+
+    Signals computed from ``bid_events`` (timing/IP signal) and ``bids``:
+      * shared_ip — distinct suppliers placing bids from the same IP
+      * burst_velocity — supplier_companies bursting bids in <2s windows
+      * tight_spreads — winning vs second-best price within 0.5%
+      * suspicious_score (0-100) per supplier
+    """
+    cutoff = now_utc() - timedelta(days=max(1, min(days, 90)))
+
+    # Tenant scoping: restrict to events owned by buyer's tenant where applicable.
+    tenant_event_ids: Optional[List[str]] = None
+    if user["role"] != "platform_admin":
+        evs = await db.events.find(
+            {"tenant_id": user.get("tenant_id")},
+            {"_id": 0, "id": 1},
+        ).to_list(5000)
+        tenant_event_ids = [e["id"] for e in evs]
+
+    bid_match: dict = {"ts": {"$gte": cutoff}}
+    if tenant_event_ids is not None:
+        bid_match["event_id"] = {"$in": tenant_event_ids}
+
+    # Shared IP clusters
+    shared_ip = await db.bid_events.aggregate([
+        {"$match": bid_match},
+        {"$group": {"_id": {"ip": "$ip", "supplier": "$supplier_company_id"},
+                    "events": {"$addToSet": "$event_id"}, "bids": {"$sum": 1}}},
+        {"$group": {"_id": "$_id.ip",
+                    "suppliers": {"$addToSet": "$_id.supplier"},
+                    "total_bids": {"$sum": "$bids"},
+                    "events": {"$addToSet": "$events"}}},
+        {"$match": {"_id": {"$ne": None}}},
+        {"$project": {"_id": 0, "ip": "$_id", "suppliers": 1, "total_bids": 1,
+                       "supplier_count": {"$size": "$suppliers"}}},
+        {"$match": {"supplier_count": {"$gt": 1}}},
+        {"$sort": {"supplier_count": -1, "total_bids": -1}},
+        {"$limit": 25},
+    ]).to_list(25)
+
+    # Burst velocity (>= 5 bids by same supplier inside 5 sec on same event)
+    burst = await db.bid_events.aggregate([
+        {"$match": bid_match},
+        {"$group": {
+            "_id": {
+                "supplier": "$supplier_company_id",
+                "event": "$event_id",
+                "bucket": {"$dateTrunc": {"date": "$ts", "unit": "second", "binSize": 5}},
+            },
+            "bids": {"$sum": 1},
+        }},
+        {"$match": {"bids": {"$gte": 5}}},
+        {"$group": {"_id": "$_id.supplier",
+                    "events": {"$addToSet": "$_id.event"},
+                    "burst_windows": {"$sum": 1},
+                    "max_burst": {"$max": "$bids"}}},
+        {"$project": {"_id": 0, "supplier_company_id": "$_id",
+                       "events": 1, "burst_windows": 1, "max_burst": 1}},
+        {"$sort": {"burst_windows": -1}},
+        {"$limit": 25},
+    ]).to_list(25)
+
+    # Tight spreads (winning vs second within 0.5%) per awarded event
+    awarded_q = {"status": "awarded"}
+    if user["role"] != "platform_admin":
+        awarded_q["tenant_id"] = user.get("tenant_id")
+    awarded = await db.events.find(awarded_q, {
+        "_id": 0, "id": 1, "title": 1, "award": 1, "auction_type": 1,
+    }).sort("created_at", -1).to_list(200)
+
+    tight = []
+    for ev in awarded:
+        for la in (ev.get("award") or {}).get("lots", []):
+            top = la.get("winning_amount") or 0
+            second = la.get("second_best_amount") or 0
+            if top > 0 and second > 0:
+                gap_pct = abs(top - second) / max(top, second) * 100.0
+                if gap_pct <= 0.5:
+                    tight.append({
+                        "event_id": ev["id"],
+                        "title": ev.get("title"),
+                        "lot_id": la.get("lot_id"),
+                        "winner": la.get("winner_supplier_company_id"),
+                        "winning_amount": top,
+                        "second_best_amount": second,
+                        "gap_pct": round(gap_pct, 3),
+                    })
+
+    # Per-supplier suspicious score: simple weighted heuristic, 0-100, capped.
+    sup_scores: dict = {}
+    for row in shared_ip:
+        for sid in row["suppliers"]:
+            sup_scores[sid] = sup_scores.get(sid, 0) + 25
+    for row in burst:
+        sid = row["supplier_company_id"]
+        sup_scores[sid] = sup_scores.get(sid, 0) + min(40, row["burst_windows"] * 8)
+    for row in tight:
+        sid = row["winner"]
+        if sid:
+            sup_scores[sid] = sup_scores.get(sid, 0) + 20
+
+    score_rows = []
+    if sup_scores:
+        scs = await db.supplier_companies.find(
+            {"id": {"$in": list(sup_scores.keys())}}, {"_id": 0, "id": 1, "name": 1},
+        ).to_list(500)
+        name_map = {s["id"]: s["name"] for s in scs}
+        for sid, score in sup_scores.items():
+            score_rows.append({
+                "supplier_company_id": sid,
+                "name": name_map.get(sid, "Unknown"),
+                "score": min(100, score),
+                "level": "high" if score >= 60 else ("medium" if score >= 30 else "low"),
+            })
+        score_rows.sort(key=lambda r: -r["score"])
+
+    return {
+        "window_days": days,
+        "shared_ip_clusters": shared_ip,
+        "burst_velocity": burst,
+        "tight_spreads": tight,
+        "supplier_scores": score_rows,
+    }
+
+# ---------- Break-Glass Identity Reveal (Platform admin only) ----------
+class BreakGlassIn(BaseModel):
+    reason: str = Field(min_length=30, max_length=500)
+
+@api.post("/events/{event_id}/break-glass")
+async def break_glass_reveal(event_id: str, body: BreakGlassIn, user: dict = Depends(get_current_user)):
+    """
+    Reveal masked supplier identities for an event during a live or recently
+    closed auction. Restricted to platform_admin. Every invocation is recorded
+    in ``break_glass_reveals`` AND the tamper-evident audit chain. The event's
+    invited buyers are notified by email.
+    """
+    if user["role"] != "platform_admin":
+        raise HTTPException(403, "Break-glass restricted to platform_admin")
+    reason = (body.reason or "").strip()
+    if len(reason) < 30:
+        raise HTTPException(400, "Reason must be at least 30 characters")
+
+    ev = await db.events.find_one({"id": event_id}, {"_id": 0})
+    if not ev:
+        raise HTTPException(404, "Event not found")
+
+    sc_ids = ev.get("invited_supplier_company_ids", [])
+    suppliers = []
+    if sc_ids:
+        suppliers = await db.supplier_companies.find(
+            {"id": {"$in": sc_ids}},
+            {"_id": 0, "id": 1, "name": 1, "categories": 1, "service_areas": 1},
+        ).to_list(500)
+
+    reveal_id = str(uuid.uuid4())
+    record = {
+        "id": reveal_id,
+        "event_id": event_id,
+        "tenant_id": ev.get("tenant_id"),
+        "actor_id": user["id"],
+        "actor_email": user["email"],
+        "reason": reason,
+        "revealed_supplier_ids": [s["id"] for s in suppliers],
+        "created_at": iso(now_utc()),
+    }
+    await db.break_glass_reveals.insert_one(record)
+    await audit(user, "event.break_glass_reveal", "event", event_id, {
+        "reveal_id": reveal_id,
+        "reason": reason,
+        "supplier_count": len(suppliers),
+    })
+
+    # Notify the buyer tenant's admins (best-effort).
+    if ev.get("tenant_id"):
+        admins = await db.users.find(
+            {"tenant_id": ev["tenant_id"], "role": {"$in": list(ROLES_BUYER)}},
+            {"_id": 0, "email": 1},
+        ).to_list(50)
+        for a in admins:
+            try:
+                await email_service.send(
+                    to=a["email"],
+                    subject=f"[BREAK-GLASS] Supplier identities revealed on event {ev.get('title','')}",
+                    html=f"<p>Platform admin <b>{user['email']}</b> revealed masked supplier "
+                         f"identities for event <b>{ev.get('title','')}</b>.</p>"
+                         f"<p><b>Reason:</b> {reason}</p>"
+                         f"<p>This event is permanently recorded in the audit log.</p>",
+                    category="break_glass",
+                    meta={"event_id": event_id, "reveal_id": reveal_id},
+                )
+            except Exception:
+                logger.exception("break-glass notification email failed")
+
+    return {
+        "ok": True,
+        "reveal_id": reveal_id,
+        "suppliers": suppliers,
+        "audit_chained": True,
+    }
+
+@api.get("/events/{event_id}/break-glass")
+async def list_break_glass(event_id: str, user: dict = Depends(get_current_user)):
+    if user["role"] != "platform_admin" and user["role"] not in ROLES_BUYER:
+        raise HTTPException(403)
+    q = {"event_id": event_id}
+    if user["role"] in ROLES_BUYER and user["role"] != "platform_admin":
+        q["tenant_id"] = user.get("tenant_id")
+    rows = await db.break_glass_reveals.find(q, {"_id": 0}).sort("created_at", -1).to_list(50)
+    return rows
+
 # ---------- Stats ----------
 @api.get("/stats")
 async def stats(user: dict = Depends(get_current_user)):
@@ -1593,6 +1934,11 @@ async def ensure_indexes():
     await db.payment_transactions.create_index("session_id", unique=True)
     await db.mfa_otps.create_index("email")
     await db.supplier_documents.create_index("supplier_company_id")
+    await db.webhook_deliveries.create_index([("status", 1), ("next_attempt_at", 1)])
+    await db.webhook_deliveries.create_index([("tenant_id", 1), ("created_at", -1)])
+    await db.email_log.create_index([("created_at", -1)])
+    await db.email_log.create_index([("category", 1), ("ok", 1)])
+    await db.break_glass_reveals.create_index([("event_id", 1), ("created_at", -1)])
 
 async def _seed_admin():
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@biddingplatform.com")
@@ -1665,10 +2011,12 @@ async def seed_data():
 async def on_startup():
     await ensure_indexes()
     await seed_data()
+    webhook_dispatcher.start()
     logger.info("Startup complete: indexes + seed data ensured")
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    await webhook_dispatcher.stop()
     client.close()
 
 # ---------- App wiring ----------
